@@ -1,0 +1,900 @@
+package com.example.engine
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Message
+import android.view.View
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import androidx.webkit.Profile
+import androidx.webkit.ProfileStore
+import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.example.model.CountryOption
+import com.example.model.LogLine
+import com.example.model.TabSlotState
+import com.example.storage.VaultRepository
+import java.io.ByteArrayInputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import kotlin.coroutines.resume
+
+class TabRuntimeBridge(
+  private val context: Context,
+  private val vaultRepo: VaultRepository,
+  private val extHelper: ExtensionInjectionHelper,
+) {
+  companion object {
+    const val TAB_COUNT = 4
+    private const val ASSET_WORKER_URL = "https://appassets.androidplatform.net/ext/worker.html"
+    private val MEDIA_BLOCK_EXTENSIONS = listOf(".mp4", ".webm", ".mp3")
+
+    fun buildAssetLoader(ctx: Context): WebViewAssetLoader =
+      WebViewAssetLoader.Builder()
+        .addPathHandler("/", WebViewAssetLoader.AssetsPathHandler(ctx))
+        .build()
+  }
+
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+  private val logSeq = AtomicLong(1L)
+  private val tabIdSeq = AtomicInteger(100)
+  private val actionSeq = AtomicInteger(1)
+
+  private val assetLoader = buildAssetLoader(context)
+
+  private val _tabStates =
+    MutableStateFlow(List(TAB_COUNT) { idx -> TabSlotState(tabIndex = idx) })
+  val tabStates: StateFlow<List<TabSlotState>> = _tabStates.asStateFlow()
+
+  private val _logs = MutableStateFlow<List<LogLine>>(emptyList())
+  val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
+
+  // Persistent containers for page WebViews and 1dp worker WebViews
+  private val pageContainers = Array(TAB_COUNT) { FrameLayout(context) }
+  private val workerContainer = FrameLayout(context)
+
+  private val pageWebViews = arrayOfNulls<WebView>(TAB_COUNT)
+  private val workerWebViews = arrayOfNulls<WebView>(TAB_COUNT)
+  private val profiles = arrayOfNulls<Profile>(TAB_COUNT)
+
+  private val activeTabIds = IntArray(TAB_COUNT) { idx -> 1000 + idx * 100 }
+  private val tabUrls = Array(TAB_COUNT) { "about:blank" }
+  private val tabStatuses = Array(TAB_COUNT) { "complete" }
+  private val mediaBlockEnabled = BooleanArray(TAB_COUNT) { false }
+
+  private val pendingScriptCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
+  private val pendingActionCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
+  private val pendingWorkerActions = Array(TAB_COUNT) { mutableListOf<JSONObject>() }
+  private val workerReadyFlags = BooleanArray(TAB_COUNT) { false }
+
+  fun getPageContainer(slotIndex: Int): FrameLayout = pageContainers[slotIndex]
+
+  fun getWorkerContainer(): FrameLayout = workerContainer
+
+  fun initializeAllSlots() {
+    extHelper.syncBackgroundRunners()
+    for (slot in 0 until TAB_COUNT) {
+      if (slot == 0) {
+        ensureSlotInitialized(0)
+      } else {
+        pageContainers[slot].postDelayed({ ensureSlotInitialized(slot) }, slot * 80L)
+      }
+    }
+  }
+
+  fun ensureSlotInitialized(slot: Int) {
+    if (pageWebViews[slot] == null) {
+      initPageWebView(slot)
+    }
+    if (workerWebViews[slot] == null) {
+      initWorkerWebView(slot)
+    }
+  }
+
+  private fun getSlotProfile(slotIndex: Int): Profile? {
+    if (profiles[slotIndex] != null) return profiles[slotIndex]
+    if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+      return runCatching {
+        ProfileStore.getInstance().getOrCreateProfile("meta_tab_$slotIndex").also {
+          profiles[slotIndex] = it
+        }
+      }.getOrNull()
+    }
+    return null
+  }
+
+  private fun getSlotCookieManager(slotIndex: Int): CookieManager {
+    val profile = getSlotProfile(slotIndex)
+    return if (profile != null) profile.cookieManager else CookieManager.getInstance()
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  private fun initPageWebView(slotIndex: Int, initialUrl: String = "about:blank") {
+    pageWebViews[slotIndex]?.let { old ->
+      pageContainers[slotIndex].removeView(old)
+      runCatching {
+        old.stopLoading()
+        old.destroy()
+      }
+    }
+
+    val wv =
+      WebView(context).apply {
+        setBackgroundColor(0xFF0A0E17.toInt())
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+          getSlotProfile(slotIndex)?.let { prof ->
+            runCatching { WebViewCompat.setProfile(this, prof.name) }
+          }
+        }
+        settings.apply {
+          javaScriptEnabled = true
+          domStorageEnabled = true
+          useWideViewPort = true
+          loadWithOverviewMode = true
+          setSupportZoom(false)
+          builtInZoomControls = false
+          displayZoomControls = false
+          setSupportMultipleWindows(true)
+          javaScriptCanOpenWindowsAutomatically = true
+          mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+          mediaPlaybackRequiresUserGesture = false
+          val baseUa = userAgentString ?: ""
+          userAgentString = baseUa.replace("; wv)", ")").replace(" wv", "")
+        }
+
+        val cm = getSlotCookieManager(slotIndex)
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(this, true)
+
+        addJavascriptInterface(PageScriptBridge(), "__ExtPageBridge")
+
+        webChromeClient =
+          object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+              updateSlotState(slotIndex) {
+                it.copy(
+                  pageProgress = newProgress,
+                  isLoading = newProgress < 100,
+                )
+              }
+            }
+
+            override fun onCreateWindow(
+              view: WebView?,
+              isDialog: Boolean,
+              isUserGesture: Boolean,
+              resultMsg: Message?,
+            ): Boolean {
+              val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+              val tempWebView = WebView(context)
+              tempWebView.webViewClient =
+                object : WebViewClient() {
+                  override fun shouldOverrideUrlLoading(
+                    v: WebView,
+                    request: WebResourceRequest,
+                  ): Boolean {
+                    val targetUrl = request.url?.toString().orEmpty()
+                    if (targetUrl.isNotBlank()) {
+                      view?.loadUrl(targetUrl)
+                    }
+                    runCatching { tempWebView.destroy() }
+                    return true
+                  }
+                }
+              transport.webView = tempWebView
+              resultMsg.sendToTarget()
+              return true
+            }
+          }
+
+        webViewClient =
+          object : WebViewClient() {
+            override fun shouldInterceptRequest(
+              view: WebView,
+              request: WebResourceRequest,
+            ): WebResourceResponse? {
+              val url = request.url?.toString().orEmpty()
+              val lower = url.lowercase(Locale.US)
+
+              if (mediaBlockEnabled[slotIndex] && MEDIA_BLOCK_EXTENSIONS.any { lower.contains(it) }) {
+                return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+              }
+
+              return extHelper.maybeInterceptSubframeForExtensions(
+                request,
+                getSlotCookieManager(slotIndex),
+              )
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+              val safeUrl = url.orEmpty()
+              tabUrls[slotIndex] = safeUrl
+              tabStatuses[slotIndex] = "loading"
+              updateSlotState(slotIndex) {
+                it.copy(currentUrl = safeUrl, isLoading = true)
+              }
+              dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "loading", safeUrl)
+              if (safeUrl.startsWith("http")) {
+                extHelper.injectMatchingScripts(view, safeUrl, "document_start")
+              }
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+              val safeUrl = url.orEmpty()
+              tabUrls[slotIndex] = safeUrl
+              tabStatuses[slotIndex] = "complete"
+              updateSlotState(slotIndex) {
+                it.copy(currentUrl = safeUrl, isLoading = false, pageProgress = 100)
+              }
+              dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
+              if (safeUrl.startsWith("http")) {
+                extHelper.injectMatchingScripts(view, safeUrl, "document_idle")
+              }
+            }
+
+            override fun onRenderProcessGone(
+              view: WebView,
+              detail: RenderProcessGoneDetail,
+            ): Boolean {
+              appendLog(
+                slotIndex,
+                "WebView renderer recovered automatically (didCrash=${detail.didCrash()})",
+              )
+              pageContainers[slotIndex].post {
+                val resumeUrl = tabUrls[slotIndex].ifBlank { "about:blank" }
+                initPageWebView(slotIndex, resumeUrl)
+              }
+              return true
+            }
+          }
+      }
+
+    pageWebViews[slotIndex] = wv
+    pageContainers[slotIndex].addView(
+      wv,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      ),
+    )
+    if (initialUrl != "about:blank") {
+      wv.loadUrl(initialUrl)
+    }
+  }
+
+  @SuppressLint("SetJavaScriptEnabled")
+  private fun initWorkerWebView(slotIndex: Int) {
+    workerWebViews[slotIndex]?.let { old ->
+      workerContainer.removeView(old)
+      runCatching {
+        old.stopLoading()
+        old.destroy()
+      }
+    }
+
+    val worker =
+      WebView(context).apply {
+        setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+        setBackgroundColor(0x00000000)
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
+          runCatching {
+            val workerProfile = ProfileStore.getInstance().getOrCreateProfile("meta_workers")
+            WebViewCompat.setProfile(this, workerProfile.name)
+          }
+        }
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        addJavascriptInterface(WorkerJsBridge(slotIndex), "AndroidWorkerBridge")
+        webViewClient =
+          object : WebViewClient() {
+            override fun shouldInterceptRequest(
+              view: WebView,
+              request: WebResourceRequest,
+            ): WebResourceResponse? {
+              val uri = request.url ?: return null
+              if (uri.path?.endsWith("/favicon.ico") == true) {
+                return WebResourceResponse("image/x-icon", null, 204, "No Content", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+              }
+              if (uri.host == "appassets.androidplatform.net" && uri.path?.startsWith("/ext/") == true) {
+                return assetLoader.shouldInterceptRequest(uri)
+              }
+              return null
+            }
+
+            override fun onRenderProcessGone(
+              view: WebView,
+              detail: RenderProcessGoneDetail,
+            ): Boolean {
+              workerContainer.post { initWorkerWebView(slotIndex) }
+              return true
+            }
+          }
+      }
+
+    workerWebViews[slotIndex] = worker
+    workerContainer.addView(worker, FrameLayout.LayoutParams(1, 1))
+    worker.loadUrl(ASSET_WORKER_URL)
+  }
+
+  fun startTab(slotIndex: Int, password: String, country: CountryOption) {
+    ensureSlotInitialized(slotIndex)
+    vaultRepo.setPassword(password)
+    vaultRepo.setCountry(country)
+    val payload =
+      JSONObject().apply {
+        put("action", "start")
+        put("password", password)
+        put("country", country.code)
+      }
+    sendActionToWorker(slotIndex, payload)
+  }
+
+  fun stopTab(slotIndex: Int) {
+    val payload = JSONObject().apply { put("action", "stop") }
+    sendActionToWorker(slotIndex, payload)
+  }
+
+  fun setCountryOnWorkers(country: CountryOption) {
+    vaultRepo.setCountry(country)
+    val payload =
+      JSONObject().apply {
+        put("action", "setCountry")
+        put("country", country.code)
+      }
+    for (slot in 0 until TAB_COUNT) {
+      sendActionToWorker(slot, payload)
+    }
+  }
+
+  fun wipeTab(slotIndex: Int) {
+    ensureSlotInitialized(slotIndex)
+    scope.launch {
+      stopTab(slotIndex)
+      clearSlotSessionData(slotIndex)
+      val wv = pageWebViews[slotIndex]
+      if (wv != null) {
+        wv.stopLoading()
+        wv.clearHistory()
+        wv.loadUrl("about:blank")
+      }
+      tabUrls[slotIndex] = "about:blank"
+      tabStatuses[slotIndex] = "complete"
+      updateSlotState(slotIndex) {
+        it.copy(
+          isRunning = false,
+          currentStep = "wiped",
+          currentUrl = "about:blank",
+          isLoading = false,
+          lastError = null,
+        )
+      }
+      appendLog(slotIndex, "Session cookies, cache, and storage wiped cleanly.")
+    }
+  }
+
+  fun refreshTab(slotIndex: Int) {
+    pageWebViews[slotIndex]?.reload()
+  }
+
+  fun destroyAll() {
+    for (i in 0 until TAB_COUNT) {
+      pageWebViews[i]?.let { wv ->
+        pageContainers[i].removeView(wv)
+        runCatching {
+          wv.stopLoading()
+          wv.destroy()
+        }
+      }
+      pageWebViews[i] = null
+      workerWebViews[i]?.let { wv ->
+        workerContainer.removeView(wv)
+        runCatching {
+          wv.stopLoading()
+          wv.destroy()
+        }
+      }
+      workerWebViews[i] = null
+    }
+  }
+
+  private fun sendActionToWorker(slotIndex: Int, payload: JSONObject) {
+    val worker = workerWebViews[slotIndex]
+    if (worker == null || !workerReadyFlags[slotIndex]) {
+      synchronized(pendingWorkerActions[slotIndex]) {
+        pendingWorkerActions[slotIndex].add(payload)
+      }
+      return
+    }
+    val reqId = "act_${slotIndex}_${actionSeq.incrementAndGet()}"
+    val callJs =
+      "window.__dispatchRuntimeAction && window.__dispatchRuntimeAction(${JSONObject.quote(reqId)}, ${JSONObject.quote(payload.toString())});"
+    worker.post { worker.evaluateJavascript(callJs, null) }
+  }
+
+  private fun dispatchTabUpdated(slotIndex: Int, tabId: Int, status: String, url: String) {
+    val worker = workerWebViews[slotIndex] ?: return
+    val changeInfo = JSONObject().apply {
+      put("status", status)
+      put("url", url)
+    }
+    val tabObj = JSONObject().apply {
+      put("id", tabId)
+      put("url", url)
+      put("status", status)
+      put("active", true)
+    }
+    val js =
+      "window.__dispatchTabUpdated && window.__dispatchTabUpdated($tabId, ${JSONObject.quote(changeInfo.toString())}, ${JSONObject.quote(tabObj.toString())});"
+    worker.post { worker.evaluateJavascript(js, null) }
+  }
+
+  private fun resolveWorkerAsync(slotIndex: Int, reqId: String, ok: Boolean, payloadJson: String) {
+    val worker = workerWebViews[slotIndex] ?: return
+    val js =
+      "window.__resolveBridgeAsync && window.__resolveBridgeAsync(${JSONObject.quote(reqId)}, $ok, ${JSONObject.quote(payloadJson)});"
+    worker.post { worker.evaluateJavascript(js, null) }
+  }
+
+  private suspend fun clearSlotSessionData(slotIndex: Int) {
+    withContext(Dispatchers.Main) {
+      runCatching {
+        val wv = pageWebViews[slotIndex]
+        val profile = getSlotProfile(slotIndex)
+        wv?.stopLoading()
+        wv?.clearFormData()
+        wv?.clearHistory()
+        if (profile != null) {
+          wv?.clearCache(true)
+        } else {
+          wv?.clearCache(false)
+        }
+        if (profile != null) {
+          withTimeoutOrNull(1800) {
+            suspendCancellableCoroutine<Unit> { cont ->
+              profile.cookieManager.removeAllCookies {
+                runCatching { profile.cookieManager.flush() }
+                if (cont.isActive) cont.resume(Unit)
+              }
+            }
+          }
+          runCatching { profile.webStorage.deleteAllData() }
+        } else {
+          // On Android 10-12 without MULTI_PROFILE: expire target domains without crashing other tabs
+          val cm = CookieManager.getInstance()
+          val domains =
+            listOf(
+              "https://www.meta.ai",
+              "https://meta.ai",
+              "https://auth.meta.com",
+              "https://accountscenter.meta.com",
+              "https://meta.com",
+              "https://www.meta.com",
+              "https://muse.ai",
+              "https://www.facebook.com",
+            )
+          val otherTabsRunning = _tabStates.value.any { it.tabIndex != slotIndex && it.isRunning }
+          if (!otherTabsRunning) {
+            withTimeoutOrNull(1800) {
+              suspendCancellableCoroutine<Unit> { cont ->
+                cm.removeAllCookies {
+                  runCatching { cm.flush() }
+                  if (cont.isActive) cont.resume(Unit)
+                }
+              }
+            }
+            runCatching { WebStorage.getInstance().deleteAllData() }
+          } else {
+            for (d in domains) {
+              expireCookiesForUrl(cm, d)
+            }
+            runCatching { cm.flush() }
+          }
+        }
+      }
+    }
+  }
+
+  private fun expireCookiesForUrl(cm: CookieManager, url: String) {
+    val raw = cm.getCookie(url).orEmpty()
+    if (raw.isBlank()) return
+    raw.split(";").forEach { part ->
+      val name = part.substringBefore("=").trim()
+      if (name.isNotBlank()) {
+        cm.setCookie(url, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+      }
+    }
+  }
+
+  private fun updateSlotState(slotIndex: Int, transform: (TabSlotState) -> TabSlotState) {
+    _tabStates.value =
+      _tabStates.value.mapIndexed { i, item -> if (i == slotIndex) transform(item) else item }
+  }
+
+  private fun appendLog(slotIndex: Int, message: String) {
+    val ts = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+    val line = LogLine(logSeq.incrementAndGet(), slotIndex, ts, message)
+    val current = _logs.value
+    _logs.value = (current + line).takeLast(250)
+  }
+
+  inner class PageScriptBridge {
+    @JavascriptInterface
+    fun onScriptResult(reqId: String, payloadJson: String) {
+      pendingScriptCallbacks.remove(reqId)?.invoke(payloadJson)
+    }
+  }
+
+  inner class WorkerJsBridge(private val slotIndex: Int) {
+
+    @JavascriptInterface
+    fun getSlotIndex(): Int = slotIndex
+
+    @JavascriptInterface
+    fun onWorkerReady(slot: Int) {
+      workerReadyFlags[slot] = true
+      updateSlotState(slot) { it.copy(isWorkerReady = true) }
+      val queued =
+        synchronized(pendingWorkerActions[slot]) {
+          pendingWorkerActions[slot].toList().also { pendingWorkerActions[slot].clear() }
+        }
+      for (payload in queued) {
+        sendActionToWorker(slot, payload)
+      }
+    }
+
+    @JavascriptInterface
+    fun onRuntimeMessage(slot: Int, messageJson: String) {
+      val obj = runCatching { JSONObject(messageJson) }.getOrNull() ?: return
+      when (obj.optString("type")) {
+        "log" -> {
+          val msg = obj.optString("msg", obj.optString("message"))
+          if (msg.isNotBlank()) appendLog(slot, msg)
+          obj.optJSONObject("state")?.let { st ->
+            updateSlotState(slot) {
+              it.copy(
+                isRunning = st.optBoolean("isRunning", it.isRunning),
+                currentStep = st.optString("currentStep", it.currentStep),
+                completedCount = st.optInt("taskCount", it.completedCount),
+              )
+            }
+          }
+        }
+        "stateUpdate" -> {
+          obj.optJSONObject("state")?.let { st ->
+            updateSlotState(slot) {
+              it.copy(
+                isRunning = st.optBoolean("isRunning", it.isRunning),
+                currentStep = st.optString("currentStep", it.currentStep),
+                completedCount = st.optInt("taskCount", it.completedCount),
+              )
+            }
+          }
+        }
+        "step" -> {
+          val name = obj.optString("name")
+          if (name.isNotBlank()) updateSlotState(slot) { it.copy(currentStep = name) }
+        }
+        "count" -> {
+          val count = obj.optInt("val", -1)
+          if (count >= 0) updateSlotState(slot) { it.copy(completedCount = count) }
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun onActionResponse(slot: Int, actionReqId: String, respJson: String) {
+      pendingActionCallbacks.remove(actionReqId)?.invoke(respJson)
+      val obj = runCatching { JSONObject(respJson) }.getOrNull() ?: return
+      if (!obj.optBoolean("ok", true)) {
+        val err = obj.optString("error")
+        if (err.isNotBlank()) {
+          updateSlotState(slot) { it.copy(lastError = err) }
+          appendLog(slot, "Error: $err")
+        }
+      }
+      obj.optJSONObject("state")?.let { st ->
+        updateSlotState(slot) {
+          it.copy(
+            isRunning = st.optBoolean("isRunning", it.isRunning),
+            currentStep = st.optString("currentStep", it.currentStep),
+            completedCount = st.optInt("taskCount", it.completedCount),
+          )
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun nativeFetch(reqId: String, url: String, method: String, headersJson: String, body: String) {
+      scope.launch(Dispatchers.IO) {
+        try {
+          val headersMap = mutableMapOf<String, String>()
+          val hObj = runCatching { JSONObject(headersJson) }.getOrNull()
+          if (hObj != null) {
+            val it = hObj.keys()
+            while (it.hasNext()) {
+              val k = it.next()
+              headersMap[k] = hObj.optString(k)
+            }
+          }
+          val resp = NativeHttpClient.execute(url, method, headersMap, body)
+          val payload =
+            JSONObject().apply {
+              put("status", resp.status)
+              put("statusText", resp.statusText)
+              put("bodyText", resp.bodyText)
+              put("headers", JSONObject(resp.headers))
+            }
+          resolveWorkerAsync(slotIndex, reqId, true, payload.toString())
+        } catch (t: Throwable) {
+          val err = JSONObject().apply { put("error", t.message ?: "Network failure") }
+          resolveWorkerAsync(slotIndex, reqId, false, err.toString())
+        }
+      }
+    }
+
+    @JavascriptInterface
+    fun storageGet(slot: Int, keysJson: String): String = vaultRepo.storageGet(slot, keysJson)
+
+    @JavascriptInterface
+    fun storageSet(slot: Int, objJson: String) = vaultRepo.storageSet(slot, objJson)
+
+    @JavascriptInterface
+    fun storageRemove(slot: Int, keysJson: String) = vaultRepo.storageRemove(slot, keysJson)
+
+    @JavascriptInterface
+    fun tabsGet(slot: Int, tabId: Int): String {
+      return JSONObject()
+        .apply {
+          put("id", activeTabIds[slot])
+          put("url", tabUrls[slot])
+          put("status", tabStatuses[slot])
+          put("active", true)
+        }
+        .toString()
+    }
+
+    @JavascriptInterface
+    fun tabsQuery(slot: Int, queryJson: String): String {
+      return JSONArray()
+        .apply {
+          put(
+            JSONObject().apply {
+              put("id", activeTabIds[slot])
+              put("url", tabUrls[slot])
+              put("status", tabStatuses[slot])
+              put("active", true)
+            }
+          )
+        }
+        .toString()
+    }
+
+    @JavascriptInterface
+    fun tabsCreate(reqId: String, slot: Int, url: String) {
+      scope.launch {
+        val newId = tabIdSeq.incrementAndGet() + (slot + 1) * 1000
+        activeTabIds[slot] = newId
+        val targetUrl = url.ifBlank { "about:blank" }
+        val wv = pageWebViews[slot]
+        if (wv != null) {
+          if (targetUrl == "about:blank") {
+            wv.stopLoading()
+            wv.clearHistory()
+          }
+          tabUrls[slot] = targetUrl
+          tabStatuses[slot] = if (targetUrl == "about:blank") "complete" else "loading"
+          wv.loadUrl(targetUrl)
+        }
+        val tabJson =
+          JSONObject()
+            .apply {
+              put("id", newId)
+              put("url", targetUrl)
+              put("status", tabStatuses[slot])
+              put("active", true)
+            }
+            .toString()
+        resolveWorkerAsync(slot, reqId, true, tabJson)
+      }
+    }
+
+    @JavascriptInterface
+    fun tabsUpdate(reqId: String, slot: Int, tabId: Int, url: String) {
+      scope.launch {
+        val wv = pageWebViews[slot]
+        if (wv != null && url.isNotBlank()) {
+          tabUrls[slot] = url
+          tabStatuses[slot] = if (url == "about:blank") "complete" else "loading"
+          wv.loadUrl(url)
+        }
+        val tabJson =
+          JSONObject()
+            .apply {
+              put("id", activeTabIds[slot])
+              put("url", tabUrls[slot])
+              put("status", tabStatuses[slot])
+              put("active", true)
+            }
+            .toString()
+        resolveWorkerAsync(slot, reqId, true, tabJson)
+      }
+    }
+
+    @JavascriptInterface
+    fun tabsRemove(slot: Int, tabId: Int) {
+      // Keep the attached WebView container intact so no black screen ever occurs
+    }
+
+    @JavascriptInterface
+    fun tabsReload(reqId: String, slot: Int, tabId: Int) {
+      scope.launch {
+        pageWebViews[slot]?.reload()
+        resolveWorkerAsync(slot, reqId, true, "{}")
+      }
+    }
+
+    @JavascriptInterface
+    fun executeScript(
+      reqId: String,
+      slot: Int,
+      tabId: Int,
+      allFrames: Boolean,
+      frameIdsJson: String,
+      funcStr: String,
+      argsJson: String,
+    ) {
+      scope.launch {
+        val wv = pageWebViews[slot]
+        if (wv == null || funcStr.isBlank()) {
+          resolveWorkerAsync(slot, reqId, true, "[]")
+          return@launch
+        }
+
+        val internalReqId = "page_${slot}_${actionSeq.incrementAndGet()}"
+        val escapedArgs = argsJson.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        val script =
+          """
+          (function(){
+            var __id = ${JSONObject.quote(internalReqId)};
+            var __reply = function(arr) {
+              if (window.__ExtPageBridge && window.__ExtPageBridge.onScriptResult) {
+                window.__ExtPageBridge.onScriptResult(__id, JSON.stringify(arr));
+              }
+            };
+            try {
+              var __fn = ($funcStr);
+              var __args = $escapedArgs;
+              Promise.resolve(__fn.apply(null, __args)).then(
+                function(res) {
+                  var out = [{ frameId: 0, result: res === undefined ? null : res }];
+                  if ($allFrames && window.frames && window.frames.length > 0) {
+                    for (var i = 0; i < window.frames.length; i++) {
+                      try {
+                        var fw = window.frames[i];
+                        if (fw && fw.document) {
+                          var subRes = __fn.apply(fw, __args);
+                          if (subRes !== undefined && !(subRes && typeof subRes.then === 'function')) {
+                            out.push({ frameId: i + 1, result: subRes });
+                          }
+                        }
+                      } catch(e){}
+                    }
+                  }
+                  __reply(out);
+                },
+                function() { __reply([{ frameId: 0, result: null }]); }
+              );
+            } catch(e) {
+              __reply([{ frameId: 0, result: null }]);
+            }
+          })();
+          """.trimIndent()
+
+        val resultJson =
+          withTimeoutOrNull(3500L) {
+            suspendCancellableCoroutine<String> { cont ->
+              pendingScriptCallbacks[internalReqId] = { payload ->
+                if (cont.isActive) cont.resume(payload)
+              }
+              cont.invokeOnCancellation { pendingScriptCallbacks.remove(internalReqId) }
+              wv.evaluateJavascript(script, null)
+            }
+          } ?: run {
+            pendingScriptCallbacks.remove(internalReqId)
+            "[{ \"frameId\": 0, \"result\": null }]"
+          }
+
+        resolveWorkerAsync(slot, reqId, true, resultJson)
+      }
+    }
+
+    @JavascriptInterface
+    fun cookiesGetAll(slot: Int, domain: String): String {
+      val cm = getSlotCookieManager(slot)
+      val host = domain.trim().trimStart('.')
+      val url = if (host.isNotBlank()) "https://$host/" else "https://www.meta.ai/"
+      val raw = cm.getCookie(url).orEmpty()
+      val arr = JSONArray()
+      if (raw.isNotBlank()) {
+        raw.split(";").forEach { pair ->
+          val eq = pair.indexOf('=')
+          if (eq > 0) {
+            val name = pair.substring(0, eq).trim()
+            val value = pair.substring(eq + 1).trim()
+            if (name.isNotBlank()) {
+              arr.put(
+                JSONObject().apply {
+                  put("name", name)
+                  put("value", value)
+                  put("domain", host.ifBlank { "meta.ai" })
+                  put("path", "/")
+                  put("secure", true)
+                }
+              )
+            }
+          }
+        }
+      }
+      return arr.toString()
+    }
+
+    @JavascriptInterface
+    fun cookiesRemove(slot: Int, url: String, name: String): Boolean {
+      if (url.isBlank() || name.isBlank()) return false
+      val cm = getSlotCookieManager(slot)
+      cm.setCookie(url, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+      return true
+    }
+
+    @JavascriptInterface
+    fun browsingDataRemove(reqId: String, slot: Int) {
+      scope.launch {
+        clearSlotSessionData(slot)
+        resolveWorkerAsync(slot, reqId, true, "true")
+      }
+    }
+
+    @JavascriptInterface
+    fun downloadFile(slot: Int, url: String, filename: String): Int {
+      return vaultRepo.saveDataUrlDownload(url, filename)
+    }
+
+    @JavascriptInterface
+    fun updateSessionRules(slot: Int, optsJson: String) {
+      val obj = runCatching { JSONObject(optsJson) }.getOrNull() ?: return
+      val addRules = obj.optJSONArray("addRules")
+      mediaBlockEnabled[slot] = addRules != null && addRules.length() > 0
+    }
+  }
+}

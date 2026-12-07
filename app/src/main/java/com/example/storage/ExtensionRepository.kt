@@ -1,0 +1,385 @@
+package com.example.storage
+
+import android.content.Context
+import android.net.Uri
+import com.example.model.ContentScriptRule
+import com.example.model.InstalledExtension
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.UUID
+import java.util.zip.ZipInputStream
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+class ExtensionRepository(private val context: Context) {
+
+  private val baseDir = File(context.filesDir, "user_extensions").apply { mkdirs() }
+  private val registryFile = File(baseDir, "registry.json")
+
+  private val _extensions = MutableStateFlow<List<InstalledExtension>>(emptyList())
+  val extensions: StateFlow<List<InstalledExtension>> = _extensions.asStateFlow()
+
+  init {
+    loadRegistry()
+  }
+
+  private fun loadRegistry() {
+    if (!registryFile.exists()) return
+    runCatching {
+      val arr = JSONArray(registryFile.readText(Charsets.UTF_8))
+      val list = mutableListOf<InstalledExtension>()
+      for (i in 0 until arr.length()) {
+        val obj = arr.optJSONObject(i) ?: continue
+        val dirPath = obj.optString("directoryPath")
+        if (dirPath.isBlank() || !File(dirPath).exists()) continue
+        list.add(
+          InstalledExtension(
+            id = obj.optString("id"),
+            name = obj.optString("name", "Extension"),
+            version = obj.optString("version", "1.0"),
+            description = obj.optString("description", ""),
+            enabled = obj.optBoolean("enabled", true),
+            directoryPath = dirPath,
+            popupPath = obj.optString("popupPath").takeIf { it.isNotBlank() },
+            backgroundScripts = jsonToList(obj.optJSONArray("backgroundScripts")),
+            contentScripts = parseRules(obj.optJSONArray("contentScripts")),
+          )
+        )
+      }
+      _extensions.value = list
+    }
+  }
+
+  private fun saveRegistry(list: List<InstalledExtension>) {
+    val arr = JSONArray()
+    for (ext in list) {
+      arr.put(
+        JSONObject().apply {
+          put("id", ext.id)
+          put("name", ext.name)
+          put("version", ext.version)
+          put("description", ext.description)
+          put("enabled", ext.enabled)
+          put("directoryPath", ext.directoryPath)
+          put("popupPath", ext.popupPath.orEmpty())
+          put("backgroundScripts", JSONArray(ext.backgroundScripts))
+          val csArr = JSONArray()
+          for (cs in ext.contentScripts) {
+            csArr.put(
+              JSONObject().apply {
+                put("matches", JSONArray(cs.matches))
+                put("excludeMatches", JSONArray(cs.excludeMatches))
+                put("jsFiles", JSONArray(cs.jsFiles))
+                put("cssFiles", JSONArray(cs.cssFiles))
+                put("runAt", cs.runAt)
+                put("allFrames", cs.allFrames)
+              }
+            )
+          }
+          put("contentScripts", csArr)
+        }
+      )
+    }
+    registryFile.writeText(arr.toString(), Charsets.UTF_8)
+  }
+
+  suspend fun installFromUri(uri: Uri): Result<InstalledExtension> =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        val rawBytes =
+          context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            ?: error("Unable to read selected file")
+        installFromBytes(rawBytes).getOrThrow()
+      }
+    }
+
+  fun installFromBytes(rawBytes: ByteArray): Result<InstalledExtension> = runCatching {
+    val zipOffset = findZipOffset(rawBytes)
+    val id = UUID.randomUUID().toString().take(12)
+    val targetDir = File(baseDir, id).apply { mkdirs() }
+
+    try {
+      ZipInputStream(ByteArrayInputStream(rawBytes, zipOffset, rawBytes.size - zipOffset)).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+          val cleanName = entry.name.replace('\\', '/').trimStart('/')
+          if (cleanName.isNotEmpty()) {
+            val outFile = File(targetDir, cleanName)
+            val canonicalTarget = targetDir.canonicalPath + File.separator
+            val canonicalOut = outFile.canonicalPath
+            if (!canonicalOut.startsWith(canonicalTarget) && canonicalOut != targetDir.canonicalPath) {
+              error("Unsafe path inside extension archive: $cleanName")
+            }
+            if (entry.isDirectory) {
+              outFile.mkdirs()
+            } else {
+              outFile.parentFile?.mkdirs()
+              outFile.outputStream().use { zis.copyTo(it) }
+            }
+          }
+          zis.closeEntry()
+          entry = zis.nextEntry
+        }
+      }
+
+      val manifestFile = findManifestFile(targetDir) ?: error("manifest.json not found in archive")
+      val rootDir = manifestFile.parentFile ?: targetDir
+      val manifest = JSONObject(manifestFile.readText(Charsets.UTF_8))
+
+      val name = manifest.optString("name", "Custom Extension").ifBlank { "Custom Extension" }
+      val version = manifest.optString("version", "1.0.0")
+      val description = manifest.optString("description", "")
+
+      val popupPath =
+        manifest.optJSONObject("action")?.optString("default_popup")?.takeIf { it.isNotBlank() }
+          ?: manifest
+            .optJSONObject("browser_action")
+            ?.optString("default_popup")
+            ?.takeIf { it.isNotBlank() }
+
+      val bgScripts = mutableListOf<String>()
+      val bgObj = manifest.optJSONObject("background")
+      if (bgObj != null) {
+        val sw = bgObj.optString("service_worker")
+        if (sw.isNotBlank()) bgScripts.add(sw)
+        val scriptsArr = bgObj.optJSONArray("scripts")
+        if (scriptsArr != null) {
+          for (i in 0 until scriptsArr.length()) {
+            val s = scriptsArr.optString(i)
+            if (s.isNotBlank()) bgScripts.add(s)
+          }
+        }
+      }
+
+      val rules = mutableListOf<ContentScriptRule>()
+      val csArray = manifest.optJSONArray("content_scripts")
+      if (csArray != null) {
+        for (i in 0 until csArray.length()) {
+          val cs = csArray.optJSONObject(i) ?: continue
+          rules.add(
+            ContentScriptRule(
+              matches = jsonToList(cs.optJSONArray("matches")),
+              excludeMatches = jsonToList(cs.optJSONArray("exclude_matches")),
+              jsFiles = jsonToList(cs.optJSONArray("js")),
+              cssFiles = jsonToList(cs.optJSONArray("css")),
+              runAt = cs.optString("run_at", "document_idle"),
+              allFrames = cs.optBoolean("all_frames", false),
+            )
+          )
+        }
+      }
+
+      val installed =
+        InstalledExtension(
+          id = id,
+          name = name,
+          version = version,
+          description = description,
+          enabled = true,
+          directoryPath = rootDir.absolutePath,
+          popupPath = popupPath,
+          backgroundScripts = bgScripts,
+          contentScripts = rules,
+        )
+
+      val updated = _extensions.value + installed
+      _extensions.value = updated
+      saveRegistry(updated)
+      installed
+    } catch (t: Throwable) {
+      targetDir.deleteRecursively()
+      throw t
+    }
+  }
+
+  fun toggleExtension(id: String) {
+    val updated =
+      _extensions.value.map { if (it.id == id) it.copy(enabled = !it.enabled) else it }
+    _extensions.value = updated
+    saveRegistry(updated)
+  }
+
+  fun removeExtension(id: String) {
+    val target = _extensions.value.firstOrNull { it.id == id }
+    val updated = _extensions.value.filterNot { it.id == id }
+    _extensions.value = updated
+    saveRegistry(updated)
+    if (target != null) {
+      runCatching { File(target.directoryPath).deleteRecursively() }
+    }
+  }
+
+  fun readExtensionFile(ext: InstalledExtension, relativePath: String): String? {
+    val clean = relativePath.replace('\\', '/').trimStart('/')
+    val root = File(ext.directoryPath)
+    val file = File(root, clean)
+    if (!file.exists() || !file.isFile) return null
+    val canonicalRoot = root.canonicalPath + File.separator
+    if (!file.canonicalPath.startsWith(canonicalRoot)) return null
+    return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+  }
+
+  fun matchingRulesForUrl(
+    url: String,
+    runAtFilter: String? = null,
+    requireAllFrames: Boolean = false,
+  ): List<Pair<InstalledExtension, ContentScriptRule>> {
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return emptyList()
+    val result = mutableListOf<Pair<InstalledExtension, ContentScriptRule>>()
+    for (ext in _extensions.value) {
+      if (!ext.enabled) continue
+      for (rule in ext.contentScripts) {
+        if (requireAllFrames && !rule.allFrames) continue
+        if (runAtFilter != null && !matchesRunAt(rule.runAt, runAtFilter)) continue
+        val included = rule.matches.any { matchGlobPattern(it, url) }
+        val excluded = rule.excludeMatches.any { matchGlobPattern(it, url) }
+        if (included && !excluded) {
+          result.add(ext to rule)
+        }
+      }
+    }
+    return result
+  }
+
+  private fun matchesRunAt(ruleRunAt: String, targetRunAt: String): Boolean {
+    return when (targetRunAt) {
+      "document_start" -> ruleRunAt == "document_start"
+      "document_idle" -> ruleRunAt != "document_start"
+      else -> ruleRunAt == targetRunAt
+    }
+  }
+
+  companion object {
+    fun findZipOffset(bytes: ByteArray): Int {
+      require(bytes.size >= 4) { "File too small to be a valid .zip or .crx extension" }
+      // Direct ZIP: PK\x03\x04
+      if (
+        bytes[0] == 0x50.toByte() &&
+          bytes[1] == 0x4B.toByte() &&
+          bytes[2] == 0x03.toByte() &&
+          bytes[3] == 0x04.toByte()
+      ) {
+        return 0
+      }
+
+      // Chrome CRX header: Cr24
+      if (
+        bytes[0] == 0x43.toByte() &&
+          bytes[1] == 0x72.toByte() &&
+          bytes[2] == 0x32.toByte() &&
+          bytes[3] == 0x34.toByte() &&
+          bytes.size >= 16
+      ) {
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val version = bb.getInt(4)
+        if (version == 3) {
+          val headerSize = bb.getInt(8)
+          val offset = 12 + headerSize
+          if (offset in 12 until bytes.size - 4) return offset
+        } else if (version == 2) {
+          val pubKeyLen = bb.getInt(8)
+          val sigLen = bb.getInt(12)
+          val offset = 16 + pubKeyLen + sigLen
+          if (offset in 16 until bytes.size - 4) return offset
+        }
+      }
+
+      // Fallback scan for ZIP local file header
+      val limit = minOf(bytes.size - 4, 131072)
+      for (i in 0..limit) {
+        if (
+          bytes[i] == 0x50.toByte() &&
+            bytes[i + 1] == 0x4B.toByte() &&
+            bytes[i + 2] == 0x03.toByte() &&
+            bytes[i + 3] == 0x04.toByte()
+        ) {
+          return i
+        }
+      }
+      error("Unsupported file format: expected .zip or .crx extension")
+    }
+
+    fun matchGlobPattern(pattern: String, url: String): Boolean {
+      val p = pattern.trim()
+      if (p == "<all_urls>" || p == "*") return true
+      val parsed = parseMatchPattern(p) ?: return false
+      return parsed.matches(url)
+    }
+
+    private fun parseMatchPattern(pattern: String): Regex? {
+      val schemeSep = pattern.indexOf("://")
+      if (schemeSep <= 0) return null
+      val scheme = pattern.substring(0, schemeSep)
+      val rest = pattern.substring(schemeSep + 3)
+      val slashIdx = rest.indexOf('/')
+      val host = if (slashIdx >= 0) rest.substring(0, slashIdx) else rest
+      val path = if (slashIdx >= 0) rest.substring(slashIdx) else "/*"
+
+      val schemeRegex =
+        when (scheme) {
+          "*" -> "https?"
+          "http" -> "http"
+          "https" -> "https"
+          else -> Regex.escape(scheme)
+        }
+
+      val hostRegex =
+        when {
+          host == "*" -> "[^/]+"
+          host.startsWith("*.") -> "(?:[^/]+\\.)?${Regex.escape(host.removePrefix("*."))}"
+          else -> Regex.escape(host)
+        }
+
+      val pathRegex =
+        buildString {
+          for (ch in path) {
+            if (ch == '*') append(".*") else append(Regex.escape(ch.toString()))
+          }
+        }
+
+      return Regex("^$schemeRegex://$hostRegex$pathRegex$", RegexOption.IGNORE_CASE)
+    }
+  }
+
+  private fun findManifestFile(dir: File): File? {
+    val direct = File(dir, "manifest.json")
+    if (direct.exists()) return direct
+    return dir.walkTopDown().maxDepth(3).firstOrNull { it.isFile && it.name == "manifest.json" }
+  }
+
+  private fun jsonToList(arr: JSONArray?): List<String> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<String>()
+    for (i in 0 until arr.length()) {
+      val s = arr.optString(i)
+      if (s.isNotBlank()) out.add(s)
+    }
+    return out
+  }
+
+  private fun parseRules(arr: JSONArray?): List<ContentScriptRule> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<ContentScriptRule>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      out.add(
+        ContentScriptRule(
+          matches = jsonToList(obj.optJSONArray("matches")),
+          excludeMatches = jsonToList(obj.optJSONArray("excludeMatches")),
+          jsFiles = jsonToList(obj.optJSONArray("jsFiles")),
+          cssFiles = jsonToList(obj.optJSONArray("cssFiles")),
+          runAt = obj.optString("runAt", "document_idle"),
+          allFrames = obj.optBoolean("allFrames", false),
+        )
+      )
+    }
+    return out
+  }
+}
