@@ -342,6 +342,7 @@ class TabRuntimeBridge(
                 dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
                 if (safeUrl.startsWith("http")) {
                   extHelper.injectMatchingScripts(view, safeUrl, "document_idle", slotIndex)
+                  injectSaveLoginDismissHelper(view, safeUrl)
                 }
               }
             }
@@ -357,6 +358,7 @@ class TabRuntimeBridge(
               dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
               if (safeUrl.startsWith("http")) {
                 extHelper.injectMatchingScripts(view, safeUrl, "document_idle", slotIndex)
+                injectSaveLoginDismissHelper(view, safeUrl)
               }
             }
 
@@ -635,6 +637,101 @@ class TabRuntimeBridge(
         cm.setCookie(url, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
       }
     }
+  }
+
+  private fun injectSaveLoginDismissHelper(view: WebView, url: String) {
+    val lower = url.lowercase(Locale.US)
+    if (
+      !lower.contains("meta.ai") &&
+      !lower.contains("meta.com") &&
+      !lower.contains("facebook.com")
+    ) {
+      return
+    }
+    val js =
+      """
+      (function() {
+        try {
+          if (window.__metaAutoSaveDismissInstalled) {
+            if (typeof window.__metaAutoDismissSaveLogin === 'function') {
+              window.__metaAutoDismissSaveLogin();
+            }
+            return;
+          }
+          window.__metaAutoSaveDismissInstalled = true;
+          var lastClickAt = 0;
+
+          var isVisible = function(el) {
+            if (!el || !el.isConnected) return false;
+            var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+            if (!rect || rect.width < 10 || rect.height < 10) return false;
+            var cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0')) {
+              return false;
+            }
+            return true;
+          };
+
+          var clickElement = function(el) {
+            try {
+              el.scrollIntoView({ block: 'center', inline: 'center' });
+            } catch(_) {}
+            try {
+              var opts = { bubbles: true, cancelable: true, view: window };
+              if (typeof PointerEvent === 'function') {
+                el.dispatchEvent(new PointerEvent('pointerdown', opts));
+                el.dispatchEvent(new PointerEvent('pointerup', opts));
+              }
+              el.dispatchEvent(new MouseEvent('mousedown', opts));
+              el.dispatchEvent(new MouseEvent('mouseup', opts));
+              el.dispatchEvent(new MouseEvent('click', opts));
+              if (typeof el.click === 'function') el.click();
+            } catch(_) {}
+          };
+
+          window.__metaAutoDismissSaveLogin = function() {
+            try {
+              var now = Date.now();
+              if (now - lastClickAt < 1200) return;
+              var bodyText = ((document.body && (document.body.innerText || document.body.textContent)) || '').toLowerCase();
+              if (bodyText.indexOf('save your login info') === -1 && bodyText.indexOf('save login info') === -1) {
+                return;
+              }
+              var hostOverlay = document.getElementById('meta-ai-auto-task-overlay-host');
+              var candidates = document.querySelectorAll('button, [role="button"], a, div[tabindex="0"], span[tabindex="0"]');
+              for (var i = 0; i < candidates.length; i++) {
+                var el = candidates[i];
+                if (hostOverlay && hostOverlay.contains(el)) continue;
+                var txt = ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+                  .replace(/\s+/g, ' ')
+                  .trim()
+                  .toLowerCase();
+                if (txt === 'not now' && isVisible(el)) {
+                  lastClickAt = now;
+                  clickElement(el);
+                  return;
+                }
+              }
+            } catch(_) {}
+          };
+
+          var observer = new MutationObserver(function() {
+            window.__metaAutoDismissSaveLogin();
+          });
+          var rootTarget = document.documentElement || document.body;
+          if (rootTarget) {
+            observer.observe(rootTarget, { childList: true, subtree: true, characterData: true });
+          }
+          setInterval(function() {
+            window.__metaAutoDismissSaveLogin();
+          }, 500);
+          setTimeout(function() {
+            window.__metaAutoDismissSaveLogin();
+          }, 150);
+        } catch(_) {}
+      })();
+      """.trimIndent()
+    view.post { view.evaluateJavascript(js, null) }
   }
 
   private fun updateSlotState(slotIndex: Int, transform: (TabSlotState) -> TabSlotState) {

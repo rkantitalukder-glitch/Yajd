@@ -326,11 +326,13 @@ class ExtensionInjectionHelper(
     val isDocPath =
       lower.contains("/anchor") ||
         lower.contains("/bframe") ||
+        lower.contains("recaptcha/api2") ||
+        lower.contains("recaptcha/enterprise") ||
         lower.contains("hcaptcha.com") ||
         lower.contains("challenges.cloudflare.com")
     val looksHtml =
       accept.contains("text/html", ignoreCase = true) ||
-        (accept.isBlank() && isDocPath)
+        isDocPath
     if (!looksHtml) return null
 
     val allFrameRules =
@@ -346,12 +348,12 @@ class ExtensionInjectionHelper(
             !k.equals("Content-Length", ignoreCase = true) &&
             !k.equals("Connection", ignoreCase = true)
         ) {
-          reqBuilder.header(k, v)
+          runCatching { reqBuilder.header(k, v) }
         }
       }
       val cookieHeader = cookieManager.getCookie(url)
       if (!cookieHeader.isNullOrBlank()) {
-        reqBuilder.header("Cookie", cookieHeader)
+        runCatching { reqBuilder.header("Cookie", cookieHeader) }
       }
       NativeHttpClient.client.newCall(reqBuilder.build()).execute().use { resp ->
         for (sc in resp.headers("Set-Cookie")) {
@@ -413,10 +415,11 @@ class ExtensionInjectionHelper(
             }
         }
         if (idlePayload.isNotEmpty()) {
-          // Ensure shim initializes in <head> when possible or before scripts at </body>
+          val bodyRegex = Regex("</body\\s*>", RegexOption.IGNORE_CASE)
+          val bodyMatch = bodyRegex.find(modified)
           modified =
-            if (modified.contains("</body>", ignoreCase = true)) {
-              modified.replaceFirst(Regex("</body>", RegexOption.IGNORE_CASE), "$idlePayload</body>")
+            if (bodyMatch != null) {
+              modified.replaceRange(bodyMatch.range, "$idlePayload${bodyMatch.value}")
             } else {
               "$modified$idlePayload"
             }
@@ -431,6 +434,8 @@ class ExtensionInjectionHelper(
           ByteArrayInputStream(modified.toByteArray(Charsets.UTF_8)),
         )
       }
+    }.onFailure { t ->
+      onExtensionLog?.invoke(slotIndex, "[ExtFrame] Error loading subframe: ${t.message}")
     }.getOrNull()
   }
 
@@ -926,6 +931,24 @@ class ExtensionInjectionHelper(
 
         var B = window.__UserExtBridge;
         var G = window.__UserExtGlobalBridge;
+
+        if (!window['__userExtErrHook_' + EXT_ID]) {
+          window['__userExtErrHook_' + EXT_ID] = true;
+          var reportErr = function(msg) {
+            try {
+              if (B && B.logMsg) B.logMsg(String(msg));
+              else if (G && G.logMsg) G.logMsg(SLOT_IDX, EXT_NAME, String(msg));
+            } catch(e){}
+          };
+          window.addEventListener('error', function(ev) {
+            if (ev && ev.message) reportErr('JS error: ' + ev.message);
+          });
+          window.addEventListener('unhandledrejection', function(ev) {
+            var reason = ev && ev.reason;
+            if (reason) reportErr('Promise error: ' + (reason.message || reason));
+          });
+        }
+
         var listeners = [];
         var portListeners = [];
         var installedListeners = [];
@@ -1338,10 +1361,11 @@ class ExtensionInjectionHelper(
             if (typeof cb === 'function') cb(t);
             return Promise.resolve(t);
           },
-          sendMessage: function(tabId, msg, cb){
+          sendMessage: function(tabId, msg, optsOrCb, maybeCb){
             var sIdx = Number(tabId) >= 1000 ? (Number(tabId) - 1000) % 4 : 0;
             if (B && typeof B.sendToTab === 'function') B.sendToTab(sIdx, JSON.stringify(msg || {}));
-            if (typeof cb === 'function') cb({});
+            var cb = typeof optsOrCb === 'function' ? optsOrCb : (typeof maybeCb === 'function' ? maybeCb : null);
+            if (cb) cb({});
             return Promise.resolve({});
           },
           create: function(opts, cb){ var t = { id: 1000, url: (opts && opts.url) || 'about:blank', active: true }; if (cb) cb(t); return Promise.resolve(t); },

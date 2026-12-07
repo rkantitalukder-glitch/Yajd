@@ -227,6 +227,28 @@ class MetaAutoProTest {
     assertTrue(repo.installFromBytes(badZip).isFailure)
 
     repo.removeExtension(installed.id)
+
+    // Verify MV3 module background parsing
+    val moduleManifest =
+      """
+      {
+        "manifest_version": 3,
+        "name": "Module Solver",
+        "version": "1.0.0",
+        "background": { "service_worker": "worker.mjs", "type": "module" }
+      }
+      """.trimIndent()
+    val moduleZip =
+      buildTestZip(
+        mapOf(
+          "manifest.json" to moduleManifest.toByteArray(),
+          "worker.mjs" to "export const ready = true;".toByteArray(),
+        )
+      )
+    val modInstalled = repo.installFromBytes(moduleZip).getOrThrow()
+    assertTrue(modInstalled.backgroundModule)
+    assertEquals(listOf("worker.mjs"), modInstalled.backgroundScripts)
+    repo.removeExtension(modInstalled.id)
   }
 
   @Test
