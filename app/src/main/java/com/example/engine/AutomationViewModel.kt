@@ -160,6 +160,9 @@ class AutomationViewModel(application: Application) : AndroidViewModel(applicati
 
   fun createPopupWebView(ext: InstalledExtension): WebView = extHelper.createPopupWebView(ext)
 
+  fun listExtensionFiles(ext: InstalledExtension): List<Pair<String, Long>> =
+    extensionRepo.listExtensionFiles(ext)
+
   fun exportVaultXlsx() {
     viewModelScope.launch {
       val res = vaultRepo.exportXlsxNow()

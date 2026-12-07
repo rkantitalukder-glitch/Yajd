@@ -136,7 +136,9 @@ class MetaAutoProTest {
         "name": "Captcha Solver Pro",
         "version": "2.1.0",
         "description": "Auto solves reCAPTCHA and hCaptcha",
+        "icons": { "48": "icons/icon48.png", "128": "icons/icon128.png" },
         "action": { "default_popup": "popup.html" },
+        "options_ui": { "page": "options.html" },
         "background": { "service_worker": "bg.js" },
         "content_scripts": [
           {
@@ -153,9 +155,13 @@ class MetaAutoProTest {
       buildTestZip(
         mapOf(
           "manifest.json" to manifest.toByteArray(),
+          "icons/icon48.png" to byteArrayOf(1, 2, 3, 4),
+          "icons/icon128.png" to byteArrayOf(5, 6, 7, 8),
           "popup.html" to "<html><body>Captcha Settings</body></html>".toByteArray(),
+          "options.html" to "<html><body>Options</body></html>".toByteArray(),
           "bg.js" to "console.log('bg');".toByteArray(),
           "solver.js" to "console.log('solving captcha');".toByteArray(),
+          "model.wasm" to byteArrayOf(0x00, 0x61, 0x73, 0x6D),
         )
       )
 
@@ -171,8 +177,30 @@ class MetaAutoProTest {
     assertEquals("Captcha Solver Pro", installed.name)
     assertEquals("2.1.0", installed.version)
     assertEquals("popup.html", installed.popupPath)
+    assertEquals("options.html", installed.optionsPath)
+    assertEquals("icons/icon128.png", installed.iconPath)
+    assertEquals(8, installed.fileCount)
+    assertTrue(installed.totalSizeBytes > 0L)
+    assertEquals(8, repo.listExtensionFiles(installed).size)
     assertTrue(installed.enabled)
     assertNotNull(repo.readExtensionFile(installed, "solver.js"))
+    assertNotNull(repo.readExtensionBytes(installed, "model.wasm?v=1"))
+
+    // Verify local extension resource server (ext-<id>.local) serves JS/WASM/PNG with CORS
+    val helper = com.example.engine.ExtensionInjectionHelper(context, repo)
+    val wasmReq =
+      object : android.webkit.WebResourceRequest {
+        override fun getUrl() = android.net.Uri.parse("https://ext-${installed.id}.local/model.wasm?t=1")
+        override fun isForMainFrame() = false
+        override fun isRedirect() = false
+        override fun hasGesture() = false
+        override fun getMethod() = "GET"
+        override fun getRequestHeaders() = emptyMap<String, String>()
+      }
+    val wasmResp = helper.maybeInterceptExtensionResource(wasmReq)
+    assertNotNull(wasmResp)
+    assertEquals("application/wasm", wasmResp!!.mimeType)
+    assertEquals("*", wasmResp.responseHeaders["Access-Control-Allow-Origin"])
 
     val iframeMatches =
       repo.matchingRulesForUrl(
@@ -208,8 +236,10 @@ class MetaAutoProTest {
     composeRule.onNodeWithTag("account_password_input").performTextInput("StrongPass123")
     composeRule.onNodeWithTag("country_bd").performClick()
 
-    // Navigate to Extensions manager tab
+    // Navigate to Extensions manager tab and verify new Browser Extensions header & button
     composeRule.onNodeWithTag("nav_extensions").performClick()
+    composeRule.onNodeWithText("Browser Extensions").assertIsDisplayed()
+    composeRule.onNodeWithTag("extensions_active_badge").assertIsDisplayed()
     composeRule.onNodeWithTag("add_extension_button").assertIsDisplayed()
     composeRule.onNodeWithText("Add Extension (.zip / .crx)").assertIsDisplayed()
 

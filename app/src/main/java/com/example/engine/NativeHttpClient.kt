@@ -22,6 +22,7 @@ object NativeHttpClient {
     val statusText: String,
     val headers: Map<String, String>,
     val bodyText: String,
+    val bodyBytes: ByteArray = ByteArray(0),
   )
 
   fun execute(
@@ -32,7 +33,9 @@ object NativeHttpClient {
   ): FetchResponse {
     val builder = Request.Builder().url(url)
     for ((k, v) in headers) {
-      if (k.isNotBlank()) builder.header(k, v)
+      if (k.isNotBlank() && !k.equals("Accept-Encoding", ignoreCase = true) && !k.equals("Host", ignoreCase = true) && !k.equals("Content-Length", ignoreCase = true)) {
+        builder.header(k, v)
+      }
     }
 
     val upper = method.uppercase()
@@ -50,11 +53,21 @@ object NativeHttpClient {
       for (name in resp.headers.names()) {
         respHeaders[name.lowercase()] = resp.header(name).orEmpty()
       }
+      val rawBytes = resp.body?.bytes() ?: ByteArray(0)
+      val ct = resp.header("Content-Type").orEmpty().lowercase()
+      val isBinary =
+        ct.contains("image/") ||
+          ct.contains("audio/") ||
+          ct.contains("video/") ||
+          ct.contains("wasm") ||
+          ct.contains("octet-stream")
+      val text = if (isBinary) "" else rawBytes.toString(Charsets.UTF_8)
       return FetchResponse(
         status = resp.code,
         statusText = resp.message,
         headers = respHeaders,
-        bodyText = resp.body?.string().orEmpty(),
+        bodyText = text,
+        bodyBytes = rawBytes,
       )
     }
   }

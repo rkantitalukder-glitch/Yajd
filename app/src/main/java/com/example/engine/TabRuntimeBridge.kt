@@ -33,6 +33,10 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReferenceArray
+import kotlin.coroutines.resume
+import kotlin.math.ceil
+import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,7 +50,54 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.coroutines.resume
+
+class ScaledWebContainer(context: Context) : FrameLayout(context) {
+  private val minLogicalWidthPx =
+    (390f * context.resources.displayMetrics.density).roundToInt().coerceAtLeast(360)
+
+  init {
+    clipChildren = true
+    clipToPadding = true
+  }
+
+  override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+    val availW = MeasureSpec.getSize(widthMeasureSpec)
+    val availH = MeasureSpec.getSize(heightMeasureSpec)
+    setMeasuredDimension(availW, availH)
+    if (availW <= 0 || availH <= 0) {
+      val zeroSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.EXACTLY)
+      for (i in 0 until childCount) {
+        getChildAt(i).measure(zeroSpec, zeroSpec)
+      }
+      return
+    }
+    val scale = if (availW < minLogicalWidthPx) availW.toFloat() / minLogicalWidthPx.toFloat() else 1f
+    val logicalW = if (scale < 1f) minLogicalWidthPx else availW
+    val logicalH = if (scale < 1f) ceil(availH / scale).toInt() else availH
+    val childWSpec = MeasureSpec.makeMeasureSpec(logicalW, MeasureSpec.EXACTLY)
+    val childHSpec = MeasureSpec.makeMeasureSpec(logicalH, MeasureSpec.EXACTLY)
+    for (i in 0 until childCount) {
+      getChildAt(i).measure(childWSpec, childHSpec)
+    }
+  }
+
+  override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+    val availW = right - left
+    val availH = bottom - top
+    if (availW <= 0 || availH <= 0) return
+    val scale = if (availW < minLogicalWidthPx) availW.toFloat() / minLogicalWidthPx.toFloat() else 1f
+    val logicalW = if (scale < 1f) minLogicalWidthPx else availW
+    val logicalH = if (scale < 1f) ceil(availH / scale).toInt() else availH
+    for (i in 0 until childCount) {
+      val child = getChildAt(i)
+      child.layout(0, 0, logicalW, logicalH)
+      child.pivotX = 0f
+      child.pivotY = 0f
+      child.scaleX = scale
+      child.scaleY = scale
+    }
+  }
+}
 
 class TabRuntimeBridge(
   private val context: Context,
@@ -79,7 +130,7 @@ class TabRuntimeBridge(
   val logs: StateFlow<List<LogLine>> = _logs.asStateFlow()
 
   // Persistent containers for page WebViews and 1dp worker WebViews
-  private val pageContainers = Array(TAB_COUNT) { FrameLayout(context) }
+  private val pageContainers = Array(TAB_COUNT) { ScaledWebContainer(context) }
   private val workerContainer = FrameLayout(context)
 
   private val pageWebViews = arrayOfNulls<WebView>(TAB_COUNT)
@@ -87,8 +138,8 @@ class TabRuntimeBridge(
   private val profiles = arrayOfNulls<Profile>(TAB_COUNT)
 
   private val activeTabIds = IntArray(TAB_COUNT) { idx -> 1000 + idx * 100 }
-  private val tabUrls = Array(TAB_COUNT) { "about:blank" }
-  private val tabStatuses = Array(TAB_COUNT) { "complete" }
+  private val tabUrls = AtomicReferenceArray(Array(TAB_COUNT) { "about:blank" })
+  private val tabStatuses = AtomicReferenceArray(Array(TAB_COUNT) { "complete" })
   private val mediaBlockEnabled = BooleanArray(TAB_COUNT) { false }
 
   private val pendingScriptCallbacks = ConcurrentHashMap<String, (String) -> Unit>()
@@ -140,6 +191,7 @@ class TabRuntimeBridge(
   @SuppressLint("SetJavaScriptEnabled")
   private fun initPageWebView(slotIndex: Int, initialUrl: String = "about:blank") {
     pageWebViews[slotIndex]?.let { old ->
+      extHelper.registerPageWebView(slotIndex, null)
       pageContainers[slotIndex].removeView(old)
       runCatching {
         old.stopLoading()
@@ -176,6 +228,7 @@ class TabRuntimeBridge(
         cm.setAcceptThirdPartyCookies(this, true)
 
         addJavascriptInterface(PageScriptBridge(), "__ExtPageBridge")
+        addJavascriptInterface(extHelper.createPageBridge(), "__UserExtGlobalBridge")
 
         webChromeClient =
           object : WebChromeClient() {
@@ -218,10 +271,30 @@ class TabRuntimeBridge(
 
         webViewClient =
           object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+              view: WebView,
+              request: WebResourceRequest,
+            ): Boolean {
+              val url = request.url?.toString().orEmpty()
+              val lower = url.lowercase(Locale.US)
+              if (
+                lower.startsWith("http://") ||
+                  lower.startsWith("https://") ||
+                  lower.startsWith("about:") ||
+                  lower.startsWith("data:") ||
+                  lower.startsWith("blob:")
+              ) {
+                return false
+              }
+              return true
+            }
+
             override fun shouldInterceptRequest(
               view: WebView,
               request: WebResourceRequest,
             ): WebResourceResponse? {
+              extHelper.maybeInterceptExtensionResource(request)?.let { return it }
+
               val url = request.url?.toString().orEmpty()
               val lower = url.lowercase(Locale.US)
 
@@ -232,32 +305,49 @@ class TabRuntimeBridge(
               return extHelper.maybeInterceptSubframeForExtensions(
                 request,
                 getSlotCookieManager(slotIndex),
+                slotIndex,
               )
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
               val safeUrl = url.orEmpty()
-              tabUrls[slotIndex] = safeUrl
-              tabStatuses[slotIndex] = "loading"
+              tabUrls.set(slotIndex, safeUrl)
+              tabStatuses.set(slotIndex, "loading")
               updateSlotState(slotIndex) {
                 it.copy(currentUrl = safeUrl, isLoading = true)
               }
               dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "loading", safeUrl)
               if (safeUrl.startsWith("http")) {
-                extHelper.injectMatchingScripts(view, safeUrl, "document_start")
+                extHelper.injectMatchingScripts(view, safeUrl, "document_start", slotIndex)
+              }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+              super.doUpdateVisitedHistory(view, url, isReload)
+              val safeUrl = url.orEmpty()
+              if (safeUrl.isNotBlank() && safeUrl != tabUrls.get(slotIndex)) {
+                tabUrls.set(slotIndex, safeUrl)
+                tabStatuses.set(slotIndex, "complete")
+                updateSlotState(slotIndex) {
+                  it.copy(currentUrl = safeUrl, isLoading = false, pageProgress = 100)
+                }
+                dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
+                if (safeUrl.startsWith("http")) {
+                  extHelper.injectMatchingScripts(view, safeUrl, "document_idle", slotIndex)
+                }
               }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
-              val safeUrl = url.orEmpty()
-              tabUrls[slotIndex] = safeUrl
-              tabStatuses[slotIndex] = "complete"
+              val safeUrl = view.url?.takeIf { it.isNotBlank() } ?: url.orEmpty()
+              tabUrls.set(slotIndex, safeUrl)
+              tabStatuses.set(slotIndex, "complete")
               updateSlotState(slotIndex) {
                 it.copy(currentUrl = safeUrl, isLoading = false, pageProgress = 100)
               }
               dispatchTabUpdated(slotIndex, activeTabIds[slotIndex], "complete", safeUrl)
               if (safeUrl.startsWith("http")) {
-                extHelper.injectMatchingScripts(view, safeUrl, "document_idle")
+                extHelper.injectMatchingScripts(view, safeUrl, "document_idle", slotIndex)
               }
             }
 
@@ -270,7 +360,7 @@ class TabRuntimeBridge(
                 "WebView renderer recovered automatically (didCrash=${detail.didCrash()})",
               )
               pageContainers[slotIndex].post {
-                val resumeUrl = tabUrls[slotIndex].ifBlank { "about:blank" }
+                val resumeUrl = tabUrls.get(slotIndex).ifBlank { "about:blank" }
                 initPageWebView(slotIndex, resumeUrl)
               }
               return true
@@ -279,6 +369,7 @@ class TabRuntimeBridge(
       }
 
     pageWebViews[slotIndex] = wv
+    extHelper.registerPageWebView(slotIndex, wv)
     pageContainers[slotIndex].addView(
       wv,
       FrameLayout.LayoutParams(
@@ -388,8 +479,8 @@ class TabRuntimeBridge(
         wv.clearHistory()
         wv.loadUrl("about:blank")
       }
-      tabUrls[slotIndex] = "about:blank"
-      tabStatuses[slotIndex] = "complete"
+      tabUrls.set(slotIndex, "about:blank")
+      tabStatuses.set(slotIndex, "complete")
       updateSlotState(slotIndex) {
         it.copy(
           isRunning = false,
@@ -409,6 +500,7 @@ class TabRuntimeBridge(
 
   fun destroyAll() {
     for (i in 0 until TAB_COUNT) {
+      extHelper.registerPageWebView(i, null)
       pageWebViews[i]?.let { wv ->
         pageContainers[i].removeView(wv)
         runCatching {
@@ -677,8 +769,8 @@ class TabRuntimeBridge(
       return JSONObject()
         .apply {
           put("id", activeTabIds[slot])
-          put("url", tabUrls[slot])
-          put("status", tabStatuses[slot])
+          put("url", tabUrls.get(slot))
+          put("status", tabStatuses.get(slot))
           put("active", true)
         }
         .toString()
@@ -691,8 +783,8 @@ class TabRuntimeBridge(
           put(
             JSONObject().apply {
               put("id", activeTabIds[slot])
-              put("url", tabUrls[slot])
-              put("status", tabStatuses[slot])
+              put("url", tabUrls.get(slot))
+              put("status", tabStatuses.get(slot))
               put("active", true)
             }
           )
@@ -705,23 +797,34 @@ class TabRuntimeBridge(
       scope.launch {
         val newId = tabIdSeq.incrementAndGet() + (slot + 1) * 1000
         activeTabIds[slot] = newId
-        val targetUrl = url.ifBlank { "about:blank" }
+        val targetUrl = url.trim().ifBlank { "about:blank" }
         val wv = pageWebViews[slot]
         if (wv != null) {
           if (targetUrl == "about:blank") {
             wv.stopLoading()
             wv.clearHistory()
+            tabUrls.set(slot, "about:blank")
+            tabStatuses.set(slot, "complete")
+            wv.loadUrl("about:blank")
+            updateSlotState(slot) {
+              it.copy(currentUrl = "about:blank", isLoading = false, pageProgress = 100)
+            }
+            dispatchTabUpdated(slot, newId, "complete", "about:blank")
+          } else {
+            val currentCommitted = wv.url?.takeIf { it.isNotBlank() } ?: tabUrls.get(slot)
+            tabUrls.set(slot, currentCommitted)
+            tabStatuses.set(slot, "loading")
+            updateSlotState(slot) { it.copy(isLoading = true) }
+            dispatchTabUpdated(slot, newId, "loading", currentCommitted)
+            wv.loadUrl(targetUrl)
           }
-          tabUrls[slot] = targetUrl
-          tabStatuses[slot] = if (targetUrl == "about:blank") "complete" else "loading"
-          wv.loadUrl(targetUrl)
         }
         val tabJson =
           JSONObject()
             .apply {
               put("id", newId)
-              put("url", targetUrl)
-              put("status", tabStatuses[slot])
+              put("url", tabUrls.get(slot))
+              put("status", tabStatuses.get(slot))
               put("active", true)
             }
             .toString()
@@ -733,17 +836,32 @@ class TabRuntimeBridge(
     fun tabsUpdate(reqId: String, slot: Int, tabId: Int, url: String) {
       scope.launch {
         val wv = pageWebViews[slot]
-        if (wv != null && url.isNotBlank()) {
-          tabUrls[slot] = url
-          tabStatuses[slot] = if (url == "about:blank") "complete" else "loading"
-          wv.loadUrl(url)
+        val targetUrl = url.trim()
+        if (wv != null && targetUrl.isNotBlank()) {
+          if (targetUrl == "about:blank") {
+            wv.stopLoading()
+            tabUrls.set(slot, "about:blank")
+            tabStatuses.set(slot, "complete")
+            wv.loadUrl("about:blank")
+            updateSlotState(slot) {
+              it.copy(currentUrl = "about:blank", isLoading = false, pageProgress = 100)
+            }
+            dispatchTabUpdated(slot, activeTabIds[slot], "complete", "about:blank")
+          } else {
+            val currentCommitted = wv.url?.takeIf { it.isNotBlank() } ?: tabUrls.get(slot)
+            tabUrls.set(slot, currentCommitted)
+            tabStatuses.set(slot, "loading")
+            updateSlotState(slot) { it.copy(isLoading = true) }
+            dispatchTabUpdated(slot, activeTabIds[slot], "loading", currentCommitted)
+            wv.loadUrl(targetUrl)
+          }
         }
         val tabJson =
           JSONObject()
             .apply {
               put("id", activeTabIds[slot])
-              put("url", tabUrls[slot])
-              put("status", tabStatuses[slot])
+              put("url", tabUrls.get(slot))
+              put("status", tabStatuses.get(slot))
               put("active", true)
             }
             .toString()

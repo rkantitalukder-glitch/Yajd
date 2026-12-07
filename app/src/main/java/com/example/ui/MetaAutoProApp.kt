@@ -215,6 +215,7 @@ fun MetaAutoProApp(viewModel: AutomationViewModel = viewModel()) {
             onOpenPopup = { viewModel.openExtensionPopup(it) },
             onClosePopup = { viewModel.closeExtensionPopup() },
             createPopupWebView = { viewModel.createPopupWebView(it) },
+            listExtensionFiles = { viewModel.listExtensionFiles(it) },
             onBackToBrowser = { viewModel.selectNavTab(MainNavTab.BROWSER) },
             modifier = Modifier.zIndex(2f),
           )

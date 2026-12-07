@@ -50,6 +50,10 @@ class ExtensionRepository(private val context: Context) {
             popupPath = obj.optString("popupPath").takeIf { it.isNotBlank() },
             backgroundScripts = jsonToList(obj.optJSONArray("backgroundScripts")),
             contentScripts = parseRules(obj.optJSONArray("contentScripts")),
+            iconPath = obj.optString("iconPath").takeIf { it.isNotBlank() },
+            optionsPath = obj.optString("optionsPath").takeIf { it.isNotBlank() },
+            fileCount = obj.optInt("fileCount", computeDirStats(File(dirPath)).first),
+            totalSizeBytes = obj.optLong("totalSizeBytes", computeDirStats(File(dirPath)).second),
           )
         )
       }
@@ -69,6 +73,10 @@ class ExtensionRepository(private val context: Context) {
           put("enabled", ext.enabled)
           put("directoryPath", ext.directoryPath)
           put("popupPath", ext.popupPath.orEmpty())
+          put("iconPath", ext.iconPath.orEmpty())
+          put("optionsPath", ext.optionsPath.orEmpty())
+          put("fileCount", ext.fileCount)
+          put("totalSizeBytes", ext.totalSizeBytes)
           put("backgroundScripts", JSONArray(ext.backgroundScripts))
           val csArr = JSONArray()
           for (cs in ext.contentScripts) {
@@ -144,6 +152,28 @@ class ExtensionRepository(private val context: Context) {
             ?.optString("default_popup")
             ?.takeIf { it.isNotBlank() }
 
+      val optionsPath =
+        manifest.optJSONObject("options_ui")?.optString("page")?.takeIf { it.isNotBlank() }
+          ?: manifest.optString("options_page").takeIf { it.isNotBlank() }
+
+      val iconsObj = manifest.optJSONObject("icons")
+      val iconPath =
+        if (iconsObj != null) {
+          iconsObj
+            .keys()
+            .asSequence()
+            .mapNotNull { key ->
+              val path = iconsObj.optString(key)
+              if (path.isNotBlank()) (key.toIntOrNull() ?: 0) to path else null
+            }
+            .maxByOrNull { it.first }
+            ?.second
+        } else {
+          null
+        }
+
+      val (fileCount, totalSizeBytes) = computeDirStats(rootDir)
+
       val bgScripts = mutableListOf<String>()
       val bgObj = manifest.optJSONObject("background")
       if (bgObj != null) {
@@ -184,9 +214,13 @@ class ExtensionRepository(private val context: Context) {
           description = description,
           enabled = true,
           directoryPath = rootDir.absolutePath,
-          popupPath = popupPath,
+          popupPath = popupPath ?: optionsPath,
           backgroundScripts = bgScripts,
           contentScripts = rules,
+          iconPath = iconPath,
+          optionsPath = optionsPath,
+          fileCount = fileCount,
+          totalSizeBytes = totalSizeBytes,
         )
 
       val updated = _extensions.value + installed
@@ -217,13 +251,41 @@ class ExtensionRepository(private val context: Context) {
   }
 
   fun readExtensionFile(ext: InstalledExtension, relativePath: String): String? {
-    val clean = relativePath.replace('\\', '/').trimStart('/')
+    return readExtensionBytes(ext, relativePath)?.toString(Charsets.UTF_8)
+  }
+
+  fun readExtensionBytes(ext: InstalledExtension, relativePath: String): ByteArray? {
+    val clean = relativePath.substringBefore('?').substringBefore('#').replace('\\', '/').trimStart('/')
+    if (clean.isBlank()) return null
     val root = File(ext.directoryPath)
     val file = File(root, clean)
     if (!file.exists() || !file.isFile) return null
     val canonicalRoot = root.canonicalPath + File.separator
     if (!file.canonicalPath.startsWith(canonicalRoot)) return null
-    return runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+    return runCatching { file.readBytes() }.getOrNull()
+  }
+
+  fun listExtensionFiles(ext: InstalledExtension): List<Pair<String, Long>> {
+    val root = File(ext.directoryPath)
+    if (!root.exists()) return emptyList()
+    val prefix = root.absolutePath.trimEnd(File.separatorChar) + File.separator
+    return root
+      .walkTopDown()
+      .filter { it.isFile }
+      .map { f -> f.absolutePath.removePrefix(prefix).replace('\\', '/') to f.length() }
+      .sortedBy { it.first }
+      .toList()
+  }
+
+  private fun computeDirStats(dir: File): Pair<Int, Long> {
+    if (!dir.exists()) return 0 to 0L
+    var count = 0
+    var bytes = 0L
+    dir.walkTopDown().filter { it.isFile }.forEach {
+      count++
+      bytes += it.length()
+    }
+    return count to bytes
   }
 
   fun matchingRulesForUrl(

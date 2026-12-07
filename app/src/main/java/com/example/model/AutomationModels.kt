@@ -70,4 +70,8 @@ data class InstalledExtension(
   val popupPath: String?,
   val backgroundScripts: List<String>,
   val contentScripts: List<ContentScriptRule>,
+  val iconPath: String? = null,
+  val optionsPath: String? = null,
+  val fileCount: Int = 0,
+  val totalSizeBytes: Long = 0L,
 )
