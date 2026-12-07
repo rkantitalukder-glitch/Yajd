@@ -209,6 +209,19 @@ class MetaAutoProTest {
       )
     assertTrue(iframeMatches.any { it.first.id == installed.id })
 
+    val enterpriseAnchorMatches =
+      repo.matchingRulesForUrl(
+        "https://www.google.com/recaptcha/enterprise/anchor?ar=1&k=6Lc",
+        requireAllFrames = true,
+      )
+    val enterpriseBframeMatches =
+      repo.matchingRulesForUrl(
+        "https://www.google.com/recaptcha/enterprise/bframe?hl=en&v=xyz",
+        requireAllFrames = true,
+      )
+    assertTrue(enterpriseAnchorMatches.any { it.first.id == installed.id })
+    assertTrue(enterpriseBframeMatches.any { it.first.id == installed.id })
+
     // Zip Slip attempt must fail
     val badZip = buildTestZip(mapOf("../escape.js" to "alert(1)".toByteArray()))
     assertTrue(repo.installFromBytes(badZip).isFailure)

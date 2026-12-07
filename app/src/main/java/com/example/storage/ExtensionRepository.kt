@@ -54,6 +54,8 @@ class ExtensionRepository(private val context: Context) {
             optionsPath = obj.optString("optionsPath").takeIf { it.isNotBlank() },
             fileCount = obj.optInt("fileCount", computeDirStats(File(dirPath)).first),
             totalSizeBytes = obj.optLong("totalSizeBytes", computeDirStats(File(dirPath)).second),
+            backgroundModule = obj.optBoolean("backgroundModule", false),
+            backgroundPage = obj.optString("backgroundPage").takeIf { it.isNotBlank() },
           )
         )
       }
@@ -77,6 +79,8 @@ class ExtensionRepository(private val context: Context) {
           put("optionsPath", ext.optionsPath.orEmpty())
           put("fileCount", ext.fileCount)
           put("totalSizeBytes", ext.totalSizeBytes)
+          put("backgroundModule", ext.backgroundModule)
+          put("backgroundPage", ext.backgroundPage.orEmpty())
           put("backgroundScripts", JSONArray(ext.backgroundScripts))
           val csArr = JSONArray()
           for (cs in ext.contentScripts) {
@@ -175,17 +179,24 @@ class ExtensionRepository(private val context: Context) {
       val (fileCount, totalSizeBytes) = computeDirStats(rootDir)
 
       val bgScripts = mutableListOf<String>()
+      var bgModule = false
+      var bgPage: String? = null
       val bgObj = manifest.optJSONObject("background")
       if (bgObj != null) {
         val sw = bgObj.optString("service_worker")
-        if (sw.isNotBlank()) bgScripts.add(sw)
+        if (sw.isNotBlank()) bgScripts.add(sw.trim().removePrefix("./"))
+        bgModule = bgObj.optString("type").equals("module", ignoreCase = true)
+        bgPage = bgObj.optString("page").takeIf { it.isNotBlank() }?.trim()?.removePrefix("./")
         val scriptsArr = bgObj.optJSONArray("scripts")
         if (scriptsArr != null) {
           for (i in 0 until scriptsArr.length()) {
             val s = scriptsArr.optString(i)
-            if (s.isNotBlank()) bgScripts.add(s)
+            if (s.isNotBlank()) bgScripts.add(s.trim().removePrefix("./"))
           }
         }
+      } else {
+        val bgPageStr = manifest.optString("background_page")
+        if (bgPageStr.isNotBlank()) bgPage = bgPageStr.trim().removePrefix("./")
       }
 
       val rules = mutableListOf<ContentScriptRule>()
@@ -197,8 +208,8 @@ class ExtensionRepository(private val context: Context) {
             ContentScriptRule(
               matches = jsonToList(cs.optJSONArray("matches")),
               excludeMatches = jsonToList(cs.optJSONArray("exclude_matches")),
-              jsFiles = jsonToList(cs.optJSONArray("js")),
-              cssFiles = jsonToList(cs.optJSONArray("css")),
+              jsFiles = jsonToList(cs.optJSONArray("js")).map { it.removePrefix("./") },
+              cssFiles = jsonToList(cs.optJSONArray("css")).map { it.removePrefix("./") },
               runAt = cs.optString("run_at", "document_idle"),
               allFrames = cs.optBoolean("all_frames", false),
             )
@@ -217,10 +228,12 @@ class ExtensionRepository(private val context: Context) {
           popupPath = popupPath ?: optionsPath,
           backgroundScripts = bgScripts,
           contentScripts = rules,
-          iconPath = iconPath,
-          optionsPath = optionsPath,
+          iconPath = iconPath?.removePrefix("./"),
+          optionsPath = optionsPath?.removePrefix("./"),
           fileCount = fileCount,
           totalSizeBytes = totalSizeBytes,
+          backgroundModule = bgModule,
+          backgroundPage = bgPage,
         )
 
       val updated = _extensions.value + installed
@@ -255,7 +268,8 @@ class ExtensionRepository(private val context: Context) {
   }
 
   fun readExtensionBytes(ext: InstalledExtension, relativePath: String): ByteArray? {
-    val clean = relativePath.substringBefore('?').substringBefore('#').replace('\\', '/').trimStart('/')
+    val decoded = Uri.decode(relativePath.substringBefore('?').substringBefore('#'))
+    val clean = decoded.replace('\\', '/').trimStart('/').removePrefix("./")
     if (clean.isBlank()) return null
     val root = File(ext.directoryPath)
     val file = File(root, clean)
@@ -298,9 +312,20 @@ class ExtensionRepository(private val context: Context) {
     for (ext in _extensions.value) {
       if (!ext.enabled) continue
       for (rule in ext.contentScripts) {
-        if (requireAllFrames && !rule.allFrames) continue
+        val isExplicitCaptchaRule =
+          rule.matches.any { m ->
+            m.contains("recaptcha", ignoreCase = true) ||
+              m.contains("hcaptcha", ignoreCase = true) ||
+              m.contains("challenges.cloudflare", ignoreCase = true)
+          }
+        if (requireAllFrames && !rule.allFrames && !isExplicitCaptchaRule) continue
         if (runAtFilter != null && !matchesRunAt(rule.runAt, runAtFilter)) continue
-        val included = rule.matches.any { matchGlobPattern(it, url) }
+        val included =
+          rule.matches.any { pattern ->
+            matchGlobPattern(pattern, url) ||
+              (pattern.contains("/recaptcha/api2", ignoreCase = true) &&
+                matchGlobPattern(pattern.replace("/recaptcha/api2", "/recaptcha/enterprise", ignoreCase = true), url))
+          }
         val excluded = rule.excludeMatches.any { matchGlobPattern(it, url) }
         if (included && !excluded) {
           result.add(ext to rule)

@@ -147,6 +147,12 @@ class TabRuntimeBridge(
   private val pendingWorkerActions = Array(TAB_COUNT) { mutableListOf<JSONObject>() }
   private val workerReadyFlags = BooleanArray(TAB_COUNT) { false }
 
+  init {
+    extHelper.onExtensionLog = { slotIdx, msg ->
+      appendLog(if (slotIdx in 0 until TAB_COUNT) slotIdx else 0, msg)
+    }
+  }
+
   fun getPageContainer(slotIndex: Int): FrameLayout = pageContainers[slotIndex]
 
   fun getWorkerContainer(): FrameLayout = workerContainer
@@ -313,6 +319,7 @@ class TabRuntimeBridge(
               val safeUrl = url.orEmpty()
               tabUrls.set(slotIndex, safeUrl)
               tabStatuses.set(slotIndex, "loading")
+              extHelper.updatePageUrl(slotIndex, safeUrl)
               updateSlotState(slotIndex) {
                 it.copy(currentUrl = safeUrl, isLoading = true)
               }
@@ -328,6 +335,7 @@ class TabRuntimeBridge(
               if (safeUrl.isNotBlank() && safeUrl != tabUrls.get(slotIndex)) {
                 tabUrls.set(slotIndex, safeUrl)
                 tabStatuses.set(slotIndex, "complete")
+                extHelper.updatePageUrl(slotIndex, safeUrl)
                 updateSlotState(slotIndex) {
                   it.copy(currentUrl = safeUrl, isLoading = false, pageProgress = 100)
                 }
@@ -342,6 +350,7 @@ class TabRuntimeBridge(
               val safeUrl = view.url?.takeIf { it.isNotBlank() } ?: url.orEmpty()
               tabUrls.set(slotIndex, safeUrl)
               tabStatuses.set(slotIndex, "complete")
+              extHelper.updatePageUrl(slotIndex, safeUrl)
               updateSlotState(slotIndex) {
                 it.copy(currentUrl = safeUrl, isLoading = false, pageProgress = 100)
               }

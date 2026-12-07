@@ -74,4 +74,6 @@ data class InstalledExtension(
   val optionsPath: String? = null,
   val fileCount: Int = 0,
   val totalSizeBytes: Long = 0L,
+  val backgroundModule: Boolean = false,
+  val backgroundPage: String? = null,
 )
