@@ -1,0 +1,57 @@
+name: Build Meta Auto Pro APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Decode debug keystore
+        run: |
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+
+      - name: Build Debug APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Rename APK for Release
+        run: cp app/build/outputs/apk/debug/app-debug.apk MetaAutoPro.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MetaAutoPro-APK
+          path: MetaAutoPro.apk
+
+      - name: Publish Latest Release APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Meta Auto Pro (Latest APK)
+          body: Automated Android APK build for Meta Auto Pro.
+          files: MetaAutoPro.apk
