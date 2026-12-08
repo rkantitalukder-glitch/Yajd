@@ -3,6 +3,7 @@ package com.example.storage
 import android.content.Context
 import android.net.Uri
 import com.example.model.ContentScriptRule
+import com.example.model.DnrQueryRedirectRule
 import com.example.model.InstalledExtension
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -39,6 +40,20 @@ class ExtensionRepository(private val context: Context) {
         val obj = arr.optJSONObject(i) ?: continue
         val dirPath = obj.optString("directoryPath")
         if (dirPath.isBlank() || !File(dirPath).exists()) continue
+        val hasDnrField = obj.has("dnrRedirectRules")
+        val dnrRules =
+          if (hasDnrField) {
+            parseDnrRules(obj.optJSONArray("dnrRedirectRules"))
+          } else {
+            val rootDir = File(dirPath)
+            val mFile = findManifestFile(rootDir)
+            if (mFile != null) {
+              runCatching { parseDnrRulesFromManifest(rootDir, JSONObject(mFile.readText(Charsets.UTF_8))) }
+                .getOrDefault(emptyList())
+            } else {
+              emptyList()
+            }
+          }
         list.add(
           InstalledExtension(
             id = obj.optString("id"),
@@ -56,6 +71,7 @@ class ExtensionRepository(private val context: Context) {
             totalSizeBytes = obj.optLong("totalSizeBytes", computeDirStats(File(dirPath)).second),
             backgroundModule = obj.optBoolean("backgroundModule", false),
             backgroundPage = obj.optString("backgroundPage").takeIf { it.isNotBlank() },
+            dnrRedirectRules = dnrRules,
           )
         )
       }
@@ -96,6 +112,17 @@ class ExtensionRepository(private val context: Context) {
             )
           }
           put("contentScripts", csArr)
+          val dnrArr = JSONArray()
+          for (dnr in ext.dnrRedirectRules) {
+            dnrArr.put(
+              JSONObject().apply {
+                put("regexFilter", dnr.regexFilter)
+                put("resourceTypes", JSONArray(dnr.resourceTypes))
+                put("queryParams", JSONObject(dnr.queryParams))
+              }
+            )
+          }
+          put("dnrRedirectRules", dnrArr)
         }
       )
     }
@@ -217,6 +244,8 @@ class ExtensionRepository(private val context: Context) {
         }
       }
 
+      val dnrRules = parseDnrRulesFromManifest(rootDir, manifest)
+
       val installed =
         InstalledExtension(
           id = id,
@@ -234,6 +263,7 @@ class ExtensionRepository(private val context: Context) {
           totalSizeBytes = totalSizeBytes,
           backgroundModule = bgModule,
           backgroundPage = bgPage,
+          dnrRedirectRules = dnrRules,
         )
 
       val updated = _extensions.value + installed
@@ -333,6 +363,28 @@ class ExtensionRepository(private val context: Context) {
       }
     }
     return result
+  }
+
+  fun rewriteUrlForDnr(url: String, resourceType: String = "sub_frame"): String {
+    if (!url.startsWith("http://") && !url.startsWith("https://")) return url
+    var current = url
+    for (ext in _extensions.value) {
+      if (!ext.enabled || ext.dnrRedirectRules.isEmpty()) continue
+      for (rule in ext.dnrRedirectRules) {
+        if (
+          rule.resourceTypes.isNotEmpty() &&
+            rule.resourceTypes.none { it.equals(resourceType, ignoreCase = true) }
+        ) {
+          continue
+        }
+        val regex = runCatching { Regex(rule.regexFilter, RegexOption.IGNORE_CASE) }.getOrNull() ?: continue
+        if (!regex.containsMatchIn(current)) continue
+        if (rule.queryParams.isNotEmpty()) {
+          current = replaceOrAddQueryParams(current, rule.queryParams)
+        }
+      }
+    }
+    return current
   }
 
   private fun matchesRunAt(ruleRunAt: String, targetRunAt: String): Boolean {
@@ -468,5 +520,100 @@ class ExtensionRepository(private val context: Context) {
       )
     }
     return out
+  }
+
+  private fun parseDnrRulesFromManifest(rootDir: File, manifest: JSONObject): List<DnrQueryRedirectRule> {
+    val dnrObj = manifest.optJSONObject("declarative_net_request") ?: return emptyList()
+    val resources = dnrObj.optJSONArray("rule_resources") ?: return emptyList()
+    val out = mutableListOf<DnrQueryRedirectRule>()
+    val canonicalRoot = rootDir.canonicalPath + File.separator
+    for (i in 0 until resources.length()) {
+      val resObj = resources.optJSONObject(i) ?: continue
+      if (!resObj.optBoolean("enabled", true)) continue
+      val relPath = resObj.optString("path").trim().trimStart('/').removePrefix("./")
+      if (relPath.isBlank()) continue
+      val rulesFile = File(rootDir, relPath)
+      if (!rulesFile.exists() || !rulesFile.isFile) continue
+      if (!rulesFile.canonicalPath.startsWith(canonicalRoot)) continue
+      val rulesArr = runCatching { JSONArray(rulesFile.readText(Charsets.UTF_8)) }.getOrNull() ?: continue
+      for (j in 0 until rulesArr.length()) {
+        val rule = rulesArr.optJSONObject(j) ?: continue
+        val action = rule.optJSONObject("action") ?: continue
+        if (!action.optString("type").equals("redirect", ignoreCase = true)) continue
+        val paramsArr =
+          action.optJSONObject("redirect")
+            ?.optJSONObject("transform")
+            ?.optJSONObject("queryTransform")
+            ?.optJSONArray("addOrReplaceParams")
+            ?: continue
+        val qParams = LinkedHashMap<String, String>()
+        for (k in 0 until paramsArr.length()) {
+          val pObj = paramsArr.optJSONObject(k) ?: continue
+          val pKey = pObj.optString("key")
+          val pVal = pObj.optString("value")
+          if (pKey.isNotBlank()) qParams[pKey] = pVal
+        }
+        if (qParams.isEmpty()) continue
+        val cond = rule.optJSONObject("condition") ?: continue
+        val regexFilter = cond.optString("regexFilter")
+        if (regexFilter.isBlank()) continue
+        val resourceTypes = jsonToList(cond.optJSONArray("resourceTypes"))
+        out.add(DnrQueryRedirectRule(regexFilter, resourceTypes, qParams))
+      }
+    }
+    return out
+  }
+
+  private fun parseDnrRules(arr: JSONArray?): List<DnrQueryRedirectRule> {
+    if (arr == null) return emptyList()
+    val out = mutableListOf<DnrQueryRedirectRule>()
+    for (i in 0 until arr.length()) {
+      val obj = arr.optJSONObject(i) ?: continue
+      val regexFilter = obj.optString("regexFilter")
+      if (regexFilter.isBlank()) continue
+      val resourceTypes = jsonToList(obj.optJSONArray("resourceTypes"))
+      val qpObj = obj.optJSONObject("queryParams")
+      val qParams = LinkedHashMap<String, String>()
+      if (qpObj != null) {
+        val keys = qpObj.keys()
+        while (keys.hasNext()) {
+          val k = keys.next()
+          qParams[k] = qpObj.optString(k)
+        }
+      }
+      if (qParams.isNotEmpty()) {
+        out.add(DnrQueryRedirectRule(regexFilter, resourceTypes, qParams))
+      }
+    }
+    return out
+  }
+
+  private fun replaceOrAddQueryParams(rawUrl: String, params: Map<String, String>): String {
+    val hashIdx = rawUrl.indexOf('#')
+    val fragment = if (hashIdx >= 0) rawUrl.substring(hashIdx) else ""
+    val withoutHash = if (hashIdx >= 0) rawUrl.substring(0, hashIdx) else rawUrl
+    val qIdx = withoutHash.indexOf('?')
+    val base = if (qIdx >= 0) withoutHash.substring(0, qIdx) else withoutHash
+    val query = if (qIdx >= 0) withoutHash.substring(qIdx + 1) else ""
+
+    val ordered = LinkedHashMap<String, String>()
+    if (query.isNotEmpty()) {
+      for (part in query.split("&")) {
+        if (part.isEmpty()) continue
+        val eq = part.indexOf('=')
+        val rawK = if (eq >= 0) part.substring(0, eq) else part
+        val decodedK = runCatching { Uri.decode(rawK) }.getOrDefault(rawK)
+        val rawV = if (eq >= 0) part.substring(eq + 1) else ""
+        ordered[decodedK] = rawV
+      }
+    }
+    for ((k, v) in params) {
+      ordered[k] = Uri.encode(v)
+    }
+    val rebuiltQuery =
+      ordered.entries.joinToString("&") { (k, encodedV) ->
+        "${Uri.encode(k)}=$encodedV"
+      }
+    return if (rebuiltQuery.isEmpty()) "$base$fragment" else "$base?$rebuiltQuery$fragment"
   }
 }

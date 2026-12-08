@@ -249,6 +249,109 @@ class MetaAutoProTest {
     assertTrue(modInstalled.backgroundModule)
     assertEquals(listOf("worker.mjs"), modInstalled.backgroundScripts)
     repo.removeExtension(modInstalled.id)
+
+    // Verify declarative_net_request rules.json queryTransform parsing + CORP header + /payload pass-through
+    val dnrManifest =
+      """
+      {
+        "manifest_version": 3,
+        "name": "Captcha GoG GOG",
+        "version": "1.0.0",
+        "declarative_net_request": {
+          "rule_resources": [
+            { "id": "ruleset_1", "enabled": true, "path": "rules.json" }
+          ]
+        },
+        "content_scripts": [
+          {
+            "matches": ["*://*.google.com/recaptcha/enterprise/*", "*://*.recaptcha.net/recaptcha/enterprise/*"],
+            "js": ["recaptcha.js"],
+            "run_at": "document_end",
+            "all_frames": true
+          },
+          {
+            "matches": ["<all_urls>"],
+            "js": ["recaptcha-visibility.js"],
+            "run_at": "document_end",
+            "all_frames": true
+          }
+        ]
+      }
+      """.trimIndent()
+    val rulesJson =
+      """
+      [
+        {
+          "id": 1,
+          "priority": 1,
+          "action": {
+            "type": "redirect",
+            "redirect": {
+              "transform": {
+                "queryTransform": {
+                  "addOrReplaceParams": [{ "key": "hl", "value": "en-US" }]
+                }
+              }
+            }
+          },
+          "condition": {
+            "regexFilter": "^https://[^\\.]*\\.(google\\.com|recaptcha\\.net)/recaptcha",
+            "resourceTypes": ["sub_frame"]
+          }
+        }
+      ]
+      """.trimIndent()
+    val dnrZip =
+      buildTestZip(
+        mapOf(
+          "manifest.json" to dnrManifest.toByteArray(),
+          "rules.json" to rulesJson.toByteArray(),
+          "recaptcha.js" to "console.log('solver');".toByteArray(),
+          "recaptcha-visibility.js" to "console.log('vis');".toByteArray(),
+          "dist/ort-wasm-simd.wasm" to byteArrayOf(0x00, 0x61, 0x73, 0x6D),
+        )
+      )
+    val dnrExt = repo.installFromBytes(dnrZip).getOrThrow()
+    assertEquals(1, dnrExt.dnrRedirectRules.size)
+    val rewritten =
+      repo.rewriteUrlForDnr(
+        "https://www.google.com/recaptcha/enterprise/anchor?k=abc&hl=bn&size=normal",
+        "sub_frame",
+      )
+    assertTrue(rewritten.contains("hl=en-US"))
+    assertFalse(rewritten.contains("hl=bn"))
+    assertEquals(
+      "https://auth.meta.com/verify",
+      repo.rewriteUrlForDnr("https://auth.meta.com/verify", "sub_frame"),
+    )
+
+    val dnrWasmReq =
+      object : android.webkit.WebResourceRequest {
+        override fun getUrl() = android.net.Uri.parse("https://ext-${dnrExt.id}.local/dist/ort-wasm-simd.wasm")
+        override fun isForMainFrame() = false
+        override fun isRedirect() = false
+        override fun hasGesture() = false
+        override fun getMethod() = "GET"
+        override fun getRequestHeaders() = emptyMap<String, String>()
+      }
+    val dnrWasmResp = helper.maybeInterceptExtensionResource(dnrWasmReq)
+    assertNotNull(dnrWasmResp)
+    assertEquals("cross-origin", dnrWasmResp!!.responseHeaders["Cross-Origin-Resource-Policy"])
+
+    // Image payload GETs inside recaptcha must not be intercepted/double-fetched by subframe HTML injector
+    val payloadReq =
+      object : android.webkit.WebResourceRequest {
+        override fun getUrl() = android.net.Uri.parse("https://www.google.com/recaptcha/enterprise/payload?p=abc&k=xyz")
+        override fun isForMainFrame() = false
+        override fun isRedirect() = false
+        override fun hasGesture() = false
+        override fun getMethod() = "GET"
+        override fun getRequestHeaders() = emptyMap<String, String>()
+      }
+    val cm = android.webkit.CookieManager.getInstance()
+    assertEquals(null, helper.maybeInterceptSubframeForExtensions(payloadReq, cm, 0))
+
+    repo.removeExtension(dnrExt.id)
   }
 
   @Test

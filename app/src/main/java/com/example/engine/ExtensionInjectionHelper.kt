@@ -25,6 +25,7 @@ import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
@@ -45,10 +46,19 @@ class ExtensionInjectionHelper(
 
   private val bgContainer = FrameLayout(context)
   private val bgWebViews = ConcurrentHashMap<String, WebView>()
+  private val bgReadyFlags = ConcurrentHashMap<String, Boolean>()
+  private val pendingBgMessages = ConcurrentHashMap<String, ConcurrentLinkedQueue<PendingBgMessage>>()
   private val offscreenWebViews = ConcurrentHashMap<String, WebView>()
   private val pageWebViewRefs = arrayOfNulls<WeakReference<WebView>>(4)
   private val pageUrlRefs = Array(4) { "about:blank" }
+  private val slotUserAgents = Array(4) { "" }
   private var activePopupRef: WeakReference<Pair<String, WebView>>? = null
+
+  private data class PendingBgMessage(
+    val slotIndex: Int,
+    val reqId: String,
+    val msgJson: String,
+  )
 
   private data class PendingDispatch(
     val extId: String,
@@ -58,6 +68,7 @@ class ExtensionInjectionHelper(
   )
 
   private val pendingDispatches = ConcurrentHashMap<String, PendingDispatch>()
+  private val resolvedPageReplies = ConcurrentHashMap<String, String>()
 
   var onExtensionLog: ((slotIndex: Int, message: String) -> Unit)? = null
 
@@ -76,6 +87,12 @@ class ExtensionInjectionHelper(
     }
   }
 
+  fun updateSlotUserAgent(slotIndex: Int, userAgent: String) {
+    if (slotIndex in slotUserAgents.indices && userAgent.isNotBlank()) {
+      slotUserAgents[slotIndex] = userAgent
+    }
+  }
+
   fun createPageBridge(): UserExtGlobalPageBridge = UserExtGlobalPageBridge()
 
   @SuppressLint("SetJavaScriptEnabled")
@@ -88,6 +105,8 @@ class ExtensionInjectionHelper(
 
     for (existingId in bgWebViews.keys.toList()) {
       if (existingId !in activeIds) {
+        bgReadyFlags.remove(existingId)
+        pendingBgMessages.remove(existingId)
         bgWebViews.remove(existingId)?.let { wv ->
           bgContainer.removeView(wv)
           runCatching {
@@ -102,7 +121,8 @@ class ExtensionInjectionHelper(
     for (ext in active) {
       if (bgWebViews.containsKey(ext.id)) continue
       runCatching {
-        val wv = createWorkerContextWebView(ext)
+        bgReadyFlags[ext.id] = false
+        val wv = createWorkerContextWebView(ext, markBgReadyOnFinish = true)
         bgWebViews[ext.id] = wv
         bgContainer.addView(wv, FrameLayout.LayoutParams(1, 1))
 
@@ -158,7 +178,10 @@ class ExtensionInjectionHelper(
   }
 
   @SuppressLint("SetJavaScriptEnabled")
-  private fun createWorkerContextWebView(ext: InstalledExtension): WebView {
+  private fun createWorkerContextWebView(
+    ext: InstalledExtension,
+    markBgReadyOnFinish: Boolean = false,
+  ): WebView {
     return WebView(context).apply {
       setLayerType(View.LAYER_TYPE_SOFTWARE, null)
       setBackgroundColor(0x00000000)
@@ -196,6 +219,22 @@ class ExtensionInjectionHelper(
             request: WebResourceRequest,
           ): WebResourceResponse? {
             return maybeInterceptExtensionResource(request)
+          }
+
+          override fun onPageFinished(view: WebView, url: String?) {
+            super.onPageFinished(view, url)
+            if (markBgReadyOnFinish) {
+              view.postDelayed(
+                {
+                  if (bgWebViews[ext.id] === view && bgReadyFlags[ext.id] != true) {
+                    bgReadyFlags[ext.id] = true
+                    flushPendingBgMessages(ext.id)
+                    onExtensionLog?.invoke(0, "[Ext:${ext.name}] Background ready")
+                  }
+                },
+                80L,
+              )
+            }
           }
         }
     }
@@ -253,6 +292,7 @@ class ExtensionInjectionHelper(
         "Access-Control-Allow-Origin" to "*",
         "Access-Control-Allow-Methods" to "GET, POST, OPTIONS",
         "Access-Control-Allow-Headers" to "*",
+        "Cross-Origin-Resource-Policy" to "cross-origin",
       )
     if (request.method.equals("OPTIONS", ignoreCase = true)) {
       return WebResourceResponse("text/plain", "utf-8", 204, "No Content", corsHeaders, ByteArrayInputStream(ByteArray(0)))
@@ -279,37 +319,56 @@ class ExtensionInjectionHelper(
       val jsList = rules.flatMap { it.second.jsFiles }.distinct()
       if (cssList.isEmpty() && jsList.isEmpty()) continue
 
-      val sb = StringBuilder()
-      sb.append("(function(){\n")
-      sb.append(buildExtensionShimJs(ext, isBackground = false, slotIndex = slotIndex)).append("\n")
-      sb.append("function __b64ToUtf8(b64){ var bin=atob(b64), len=bin.length, bytes=new Uint8Array(len); for(var i=0;i<len;i++) bytes[i]=bin.charCodeAt(i); return new TextDecoder('utf-8').decode(bytes); }\n")
-      for (cssRel in cssList) {
-        val css = extensionRepo.readExtensionFile(ext, cssRel) ?: continue
-        val b64 = Base64.encodeToString(css.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        sb.append(
-          """
-          try {
-            var s = document.createElement('style');
-            s.textContent = __b64ToUtf8('$b64');
-            (document.head || document.documentElement).appendChild(s);
-          } catch(e){}
-          """.trimIndent()
-        ).append("\n")
+      val shimAndCss = StringBuilder()
+      shimAndCss.append(buildExtensionShimJs(ext, isBackground = false, slotIndex = slotIndex)).append("\n")
+      if (cssList.isNotEmpty()) {
+        shimAndCss.append("(function(){\n")
+        for (cssRel in cssList) {
+          val css = extensionRepo.readExtensionFile(ext, cssRel) ?: continue
+          val safeCssKey = "${ext.id}_${cssRel}".replace(Regex("[^a-zA-Z0-9_]"), "_")
+          shimAndCss.append(
+            """
+            try {
+              if (!document.getElementById('__userExtCss_$safeCssKey')) {
+                var s = document.createElement('style');
+                s.id = '__userExtCss_$safeCssKey';
+                s.textContent = ${JSONObject.quote(css)};
+                (document.head || document.documentElement).appendChild(s);
+              }
+            } catch(e){}
+            """.trimIndent()
+          ).append("\n")
+        }
+        shimAndCss.append("})();")
       }
-      for (jsRel in jsList) {
-        val js = extensionRepo.readExtensionFile(ext, jsRel) ?: continue
-        val b64 = Base64.encodeToString(js.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-        sb.append(
-          """
-          try {
-            (0, eval)(__b64ToUtf8('$b64'));
-          } catch(e){ console.warn('[Ext:${ext.name}]', e); }
-          """.trimIndent()
-        ).append("\n")
-      }
-      sb.append("})();")
+      webView.evaluateJavascript(shimAndCss.toString(), null)
 
-      webView.evaluateJavascript(sb.toString(), null)
+      // Execute each content script directly via evaluateJavascript (never eval()) so strict site CSP
+      // without 'unsafe-eval' (e.g. auth.meta.com) cannot block extension scripts, and guard per file
+      // so repeated SPA/history callbacks never duplicate polling loops.
+      for (jsRel in jsList) {
+        val rawJs = extensionRepo.readExtensionFile(ext, jsRel) ?: continue
+        val sanitizedJs = rawJs.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+        val safeJsKey = "${ext.id}_${jsRel}".replace(Regex("[^a-zA-Z0-9_]"), "_")
+        val directScript =
+          """
+          (function(){
+            var runKey = '__userExtRan_$safeJsKey';
+            if (window[runKey]) return;
+            window[runKey] = true;
+            try {
+          $sanitizedJs
+            } catch(e) {
+              try {
+                if (window.__UserExtGlobalBridge && window.__UserExtGlobalBridge.logMsg) {
+                  window.__UserExtGlobalBridge.logMsg($slotIndex, ${JSONObject.quote(ext.name)}, 'Content script error ($jsRel): ' + (e && e.message || e));
+                }
+              } catch(_){}
+            }
+          })();
+          """.trimIndent()
+        webView.evaluateJavascript(directScript, null)
+      }
     }
   }
 
@@ -323,11 +382,41 @@ class ExtensionInjectionHelper(
     val url = request.url?.toString().orEmpty()
     val accept = request.requestHeaders["Accept"] ?: request.requestHeaders["accept"] ?: ""
     val lower = url.lowercase(Locale.US)
+    val pathOnly = (request.url?.path ?: "").lowercase(Locale.US)
+
+    val isNonDocSubresource =
+      pathOnly.endsWith(".js") ||
+        pathOnly.endsWith(".mjs") ||
+        pathOnly.endsWith(".css") ||
+        pathOnly.endsWith(".png") ||
+        pathOnly.endsWith(".jpg") ||
+        pathOnly.endsWith(".jpeg") ||
+        pathOnly.endsWith(".gif") ||
+        pathOnly.endsWith(".webp") ||
+        pathOnly.endsWith(".svg") ||
+        pathOnly.endsWith(".woff") ||
+        pathOnly.endsWith(".woff2") ||
+        pathOnly.endsWith(".wasm") ||
+        pathOnly.contains("/recaptcha/api2/payload") ||
+        pathOnly.contains("/recaptcha/enterprise/payload") ||
+        pathOnly.contains("/recaptcha/api2/reload") ||
+        pathOnly.contains("/recaptcha/enterprise/reload") ||
+        pathOnly.contains("/recaptcha/api2/userverify") ||
+        pathOnly.contains("/recaptcha/enterprise/userverify") ||
+        pathOnly.contains("/recaptcha/api2/clr") ||
+        pathOnly.contains("/recaptcha/enterprise/clr") ||
+        pathOnly.contains("/recaptcha/api2/webworker") ||
+        pathOnly.contains("/recaptcha/enterprise/webworker")
+    if (isNonDocSubresource) return null
+
     val isDocPath =
-      lower.contains("/anchor") ||
-        lower.contains("/bframe") ||
-        lower.contains("recaptcha/api2") ||
-        lower.contains("recaptcha/enterprise") ||
+      pathOnly.contains("/recaptcha/api2/anchor") ||
+        pathOnly.contains("/recaptcha/api2/bframe") ||
+        pathOnly.contains("/recaptcha/api2/fallback") ||
+        pathOnly.contains("/recaptcha/enterprise/anchor") ||
+        pathOnly.contains("/recaptcha/enterprise/bframe") ||
+        pathOnly.contains("/recaptcha/enterprise/fallback") ||
+        lower.contains("fbsbx.com/captcha") ||
         lower.contains("hcaptcha.com") ||
         lower.contains("challenges.cloudflare.com")
     val looksHtml =
@@ -335,12 +424,18 @@ class ExtensionInjectionHelper(
         isDocPath
     if (!looksHtml) return null
 
+    val fetchUrl = extensionRepo.rewriteUrlForDnr(url, "sub_frame")
     val allFrameRules =
-      extensionRepo.matchingRulesForUrl(url, runAtFilter = null, requireAllFrames = true)
+      (extensionRepo.matchingRulesForUrl(fetchUrl, runAtFilter = null, requireAllFrames = true) +
+        extensionRepo.matchingRulesForUrl(url, runAtFilter = null, requireAllFrames = true))
+        .distinctBy { it.first.id to it.second }
     if (allFrameRules.isEmpty()) return null
 
     return runCatching {
-      val reqBuilder = Request.Builder().url(url)
+      val reqBuilder = Request.Builder().url(fetchUrl)
+      var hasUa = false
+      var hasLang = false
+      var hasAccept = false
       for ((k, v) in request.requestHeaders) {
         if (
           !k.equals("Accept-Encoding", ignoreCase = true) &&
@@ -348,16 +443,38 @@ class ExtensionInjectionHelper(
             !k.equals("Content-Length", ignoreCase = true) &&
             !k.equals("Connection", ignoreCase = true)
         ) {
+          if (k.equals("User-Agent", ignoreCase = true)) hasUa = true
+          if (k.equals("Accept-Language", ignoreCase = true)) hasLang = true
+          if (k.equals("Accept", ignoreCase = true)) hasAccept = true
           runCatching { reqBuilder.header(k, v) }
         }
       }
-      val cookieHeader = cookieManager.getCookie(url)
+      if (!hasUa) {
+        val fallbackUa =
+          slotUserAgents.getOrNull(slotIndex)?.takeIf { it.isNotBlank() }
+            ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
+        reqBuilder.header("User-Agent", fallbackUa)
+      }
+      if (!hasLang) {
+        reqBuilder.header("Accept-Language", "en-US,en;q=0.9")
+      }
+      if (!hasAccept) {
+        reqBuilder.header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+      }
+      val cookieHeader =
+        cookieManager.getCookie(fetchUrl)?.takeIf { it.isNotBlank() }
+          ?: cookieManager.getCookie(url)
       if (!cookieHeader.isNullOrBlank()) {
         runCatching { reqBuilder.header("Cookie", cookieHeader) }
       }
       NativeHttpClient.client.newCall(reqBuilder.build()).execute().use { resp ->
+        val finalUrl = resp.request.url.toString()
         for (sc in resp.headers("Set-Cookie")) {
-          if (sc.isNotBlank()) cookieManager.setCookie(url, sc)
+          if (sc.isNotBlank()) {
+            cookieManager.setCookie(url, sc)
+            if (fetchUrl != url) cookieManager.setCookie(fetchUrl, sc)
+            if (finalUrl != fetchUrl && finalUrl != url) cookieManager.setCookie(finalUrl, sc)
+          }
         }
         val contentType = resp.header("Content-Type").orEmpty()
         if (!resp.isSuccessful || !contentType.contains("text/html", ignoreCase = true)) {
@@ -400,7 +517,7 @@ class ExtensionInjectionHelper(
               )
             )
           }
-          onExtensionLog?.invoke(slotIndex, "[Ext:${ext.name}] Active in frame: ${Uri.parse(url).path ?: url}")
+          onExtensionLog?.invoke(slotIndex, "[Ext:${ext.name}] Active in frame: ${Uri.parse(fetchUrl).path ?: fetchUrl}")
         }
 
         var modified = html
@@ -683,10 +800,26 @@ class ExtensionInjectionHelper(
     }
   }
 
+  private fun flushPendingBgMessages(extId: String) {
+    val queue = pendingBgMessages[extId] ?: return
+    while (true) {
+      val item = queue.poll() ?: break
+      dispatchMessageToBackground(extId, item.slotIndex, item.reqId, item.msgJson)
+    }
+  }
+
   private fun dispatchMessageToBackground(extId: String, slotIndex: Int, reqId: String, msgJson: String) {
+    val bgWv = bgWebViews[extId]
+    val offWv = offscreenWebViews[extId]
+    val isBgReady = bgWv != null && bgReadyFlags[extId] == true
+    if (bgWv != null && !isBgReady && offWv == null) {
+      pendingBgMessages.getOrPut(extId) { ConcurrentLinkedQueue() }
+        .add(PendingBgMessage(slotIndex, reqId, msgJson))
+      return
+    }
     val targets = mutableListOf<WebView>()
-    bgWebViews[extId]?.let { targets.add(it) }
-    offscreenWebViews[extId]?.let { targets.add(it) }
+    if (bgWv != null && isBgReady) targets.add(bgWv)
+    if (offWv != null) targets.add(offWv)
     if (targets.isEmpty()) {
       resolvePageMessage(extId, slotIndex, reqId, "null")
       return
@@ -720,6 +853,10 @@ class ExtensionInjectionHelper(
 
   private fun resolvePageMessage(extId: String, slotIndex: Int, reqId: String, replyJson: String) {
     if (slotIndex in pageWebViewRefs.indices) {
+      if (resolvedPageReplies.size > 500) {
+        resolvedPageReplies.clear()
+      }
+      resolvedPageReplies[reqId] = replyJson
       val pageJs = broadcastToFramesJs("resolve", extId, reqId, replyJson)
       pageWebViewRefs[slotIndex]?.get()?.let { wv ->
         wv.post { wv.evaluateJavascript(pageJs, null) }
@@ -751,6 +888,9 @@ class ExtensionInjectionHelper(
     fun sendToBackground(extId: String, slotIndex: Int, reqId: String, msgJson: String) {
       dispatchMessageToBackground(extId, slotIndex, reqId, msgJson)
     }
+
+    @JavascriptInterface
+    fun takeReply(reqId: String): String? = resolvedPageReplies.remove(reqId)
 
     @JavascriptInterface
     fun logMsg(slotIndex: Int, extName: String, msg: String) {
@@ -1261,15 +1401,35 @@ class ExtensionInjectionHelper(
           var reqId = 'm_${safeSuffix}_' + (seq++);
           return new Promise(function(resolve) {
             var done = false;
+            var pollTimer = null;
             var finish = function(val) {
               if (done) return;
               done = true;
+              if (pollTimer !== null) {
+                clearInterval(pollTimer);
+                pollTimer = null;
+              }
               resolve(val);
               if (typeof cb === 'function') {
                 try { cb(val); } catch(e){}
               }
             };
             pendingMsgs[reqId] = finish;
+            if (G && typeof G.takeReply === 'function') {
+              pollTimer = setInterval(function() {
+                if (done) {
+                  clearInterval(pollTimer);
+                  pollTimer = null;
+                  return;
+                }
+                try {
+                  var rep = G.takeReply(reqId);
+                  if (rep !== null && rep !== undefined) {
+                    window.__userExtResolvePageMsg(EXT_ID, reqId, String(rep));
+                  }
+                } catch(e){}
+              }, 40);
+            }
             setTimeout(function(){
               if (pendingMsgs[reqId]) {
                 delete pendingMsgs[reqId];
@@ -1308,8 +1468,9 @@ class ExtensionInjectionHelper(
                     try {
                       doStorageGet('__extInstalledVer', function(st){
                         if (!st || st.__extInstalledVer !== EXT_VER) {
-                          doStorageSet({ __extInstalledVer: EXT_VER });
-                          try { fn({ reason: 'install' }); } catch(e){}
+                          Promise.resolve(fn({ reason: 'install' })).then(function(){
+                            doStorageSet({ __extInstalledVer: EXT_VER });
+                          }, function(){});
                         }
                       });
                     } catch(e){}

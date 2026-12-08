@@ -60,6 +60,12 @@ data class ContentScriptRule(
   val allFrames: Boolean,
 )
 
+data class DnrQueryRedirectRule(
+  val regexFilter: String,
+  val resourceTypes: List<String> = emptyList(),
+  val queryParams: Map<String, String> = emptyMap(),
+)
+
 data class InstalledExtension(
   val id: String,
   val name: String,
@@ -76,4 +82,6 @@ data class InstalledExtension(
   val totalSizeBytes: Long = 0L,
   val backgroundModule: Boolean = false,
   val backgroundPage: String? = null,
+  val dnrRedirectRules: List<DnrQueryRedirectRule> = emptyList(),
 )
+

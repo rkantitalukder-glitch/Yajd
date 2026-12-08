@@ -226,7 +226,9 @@ class TabRuntimeBridge(
           mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
           mediaPlaybackRequiresUserGesture = false
           val baseUa = userAgentString ?: ""
-          userAgentString = baseUa.replace("; wv)", ")").replace(" wv", "")
+          val cleanUa = baseUa.replace("; wv)", ")").replace(" wv", "")
+          userAgentString = cleanUa
+          extHelper.updateSlotUserAgent(slotIndex, cleanUa)
         }
 
         val cm = getSlotCookieManager(slotIndex)
@@ -659,7 +661,8 @@ class TabRuntimeBridge(
             return;
           }
           window.__metaAutoSaveDismissInstalled = true;
-          var lastClickAt = 0;
+          var lastNotNowAt = 0;
+          var lastStayAt = 0;
 
           var isVisible = function(el) {
             if (!el || !el.isConnected) return false;
@@ -692,12 +695,19 @@ class TabRuntimeBridge(
           window.__metaAutoDismissSaveLogin = function() {
             try {
               var now = Date.now();
-              if (now - lastClickAt < 1200) return;
               var bodyText = ((document.body && (document.body.innerText || document.body.textContent)) || '').toLowerCase();
-              if (bodyText.indexOf('save your login info') === -1 && bodyText.indexOf('save login info') === -1) {
-                return;
-              }
               var hostOverlay = document.getElementById('meta-ai-auto-task-overlay-host');
+
+              var hasSaveLogin =
+                bodyText.indexOf('save your login info') !== -1 ||
+                bodyText.indexOf('save login info') !== -1;
+              var hasLeavePage =
+                bodyText.indexOf('leave page') !== -1 &&
+                (bodyText.indexOf('your change may not be saved') !== -1 ||
+                  bodyText.indexOf('stay on page') !== -1);
+
+              if (!hasSaveLogin && !hasLeavePage) return;
+
               var candidates = document.querySelectorAll('button, [role="button"], a, div[tabindex="0"], span[tabindex="0"]');
               for (var i = 0; i < candidates.length; i++) {
                 var el = candidates[i];
@@ -706,8 +716,14 @@ class TabRuntimeBridge(
                   .replace(/\s+/g, ' ')
                   .trim()
                   .toLowerCase();
-                if (txt === 'not now' && isVisible(el)) {
-                  lastClickAt = now;
+
+                if (hasLeavePage && txt === 'stay on page' && now - lastStayAt >= 800 && isVisible(el)) {
+                  lastStayAt = now;
+                  clickElement(el);
+                  return;
+                }
+                if (hasSaveLogin && txt === 'not now' && now - lastNotNowAt >= 1200 && isVisible(el)) {
+                  lastNotNowAt = now;
                   clickElement(el);
                   return;
                 }
