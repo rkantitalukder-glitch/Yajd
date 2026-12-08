@@ -338,18 +338,32 @@ class MetaAutoProTest {
     assertNotNull(dnrWasmResp)
     assertEquals("cross-origin", dnrWasmResp!!.responseHeaders["Cross-Origin-Resource-Policy"])
 
-    // Image payload GETs inside recaptcha must not be intercepted/double-fetched by subframe HTML injector
-    val payloadReq =
+    // Uppercase host matching in WebView must still resolve installed extension files cleanly
+    val upperReq =
       object : android.webkit.WebResourceRequest {
-        override fun getUrl() = android.net.Uri.parse("https://www.google.com/recaptcha/enterprise/payload?p=abc&k=xyz")
+        override fun getUrl() = android.net.Uri.parse("https://EXT-${dnrExt.id.uppercase()}.local/recaptcha.js")
         override fun isForMainFrame() = false
         override fun isRedirect() = false
         override fun hasGesture() = false
         override fun getMethod() = "GET"
         override fun getRequestHeaders() = emptyMap<String, String>()
       }
+    assertNotNull(helper.maybeInterceptExtensionResource(upperReq))
+
+    // Image payload, replaceimage, and log GETs inside recaptcha must not be intercepted/double-fetched
     val cm = android.webkit.CookieManager.getInstance()
-    assertEquals(null, helper.maybeInterceptSubframeForExtensions(payloadReq, cm, 0))
+    for (skipPath in listOf("payload?p=abc&k=xyz", "replaceimage?c=123", "log?k=xyz")) {
+      val skipReq =
+        object : android.webkit.WebResourceRequest {
+          override fun getUrl() = android.net.Uri.parse("https://www.google.com/recaptcha/enterprise/$skipPath")
+          override fun isForMainFrame() = false
+          override fun isRedirect() = false
+          override fun hasGesture() = false
+          override fun getMethod() = "GET"
+          override fun getRequestHeaders() = emptyMap<String, String>()
+        }
+      assertEquals(null, helper.maybeInterceptSubframeForExtensions(skipReq, cm, 0))
+    }
 
     repo.removeExtension(dnrExt.id)
   }

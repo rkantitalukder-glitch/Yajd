@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.os.Build
 import android.os.Message
 import android.view.View
+import android.webkit.ConsoleMessage
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
@@ -247,6 +248,16 @@ class TabRuntimeBridge(
                   isLoading = newProgress < 100,
                 )
               }
+            }
+
+            override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
+              if (consoleMessage.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                val msg = consoleMessage.message().orEmpty().take(180)
+                if (msg.isNotBlank()) {
+                  appendLog(slotIndex, "[WebErr] $msg")
+                }
+              }
+              return super.onConsoleMessage(consoleMessage)
             }
 
             override fun onCreateWindow(
@@ -708,23 +719,51 @@ class TabRuntimeBridge(
 
               if (!hasSaveLogin && !hasLeavePage) return;
 
-              var candidates = document.querySelectorAll('button, [role="button"], a, div[tabindex="0"], span[tabindex="0"]');
-              for (var i = 0; i < candidates.length; i++) {
-                var el = candidates[i];
-                if (hostOverlay && hostOverlay.contains(el)) continue;
-                var txt = ((el.innerText || el.textContent || el.getAttribute('aria-label') || '') + '')
+              var getNormText = function(el) {
+                return ((el && (el.innerText || el.textContent || (el.getAttribute && el.getAttribute('aria-label')) || '')) + '')
                   .replace(/\s+/g, ' ')
                   .trim()
                   .toLowerCase();
+              };
 
-                if (hasLeavePage && txt === 'stay on page' && now - lastStayAt >= 800 && isVisible(el)) {
+              var findTargetButton = function(targetText, forbidText) {
+                var primary = document.querySelectorAll('button, [role="button"], a, div[tabindex], span[tabindex]');
+                for (var i = 0; i < primary.length; i++) {
+                  var el = primary[i];
+                  if (hostOverlay && hostOverlay.contains(el)) continue;
+                  var txt = getNormText(el);
+                  if (txt === targetText && isVisible(el)) return el;
+                }
+                var dialogNodes = document.querySelectorAll('[role="dialog"] *, [aria-modal="true"] *');
+                for (var j = 0; j < dialogNodes.length; j++) {
+                  var node = dialogNodes[j];
+                  if (hostOverlay && hostOverlay.contains(node)) continue;
+                  var nodeTxt = getNormText(node);
+                  if (nodeTxt === targetText && isVisible(node)) {
+                    var clickTarget = (node.closest && node.closest('[role="button"], button, a, div[tabindex], span[tabindex]')) || node;
+                    var parentTxt = getNormText(clickTarget);
+                    if (parentTxt === targetText && (!forbidText || parentTxt.indexOf(forbidText) === -1) && isVisible(clickTarget)) {
+                      return clickTarget;
+                    }
+                    return node;
+                  }
+                }
+                return null;
+              };
+
+              if (hasLeavePage && now - lastStayAt >= 800) {
+                var stayBtn = findTargetButton('stay on page', 'leave page');
+                if (stayBtn) {
                   lastStayAt = now;
-                  clickElement(el);
+                  clickElement(stayBtn);
                   return;
                 }
-                if (hasSaveLogin && txt === 'not now' && now - lastNotNowAt >= 1200 && isVisible(el)) {
+              }
+              if (hasSaveLogin && now - lastNotNowAt >= 1200) {
+                var notNowBtn = findTargetButton('not now', 'save');
+                if (notNowBtn) {
                   lastNotNowAt = now;
-                  clickElement(el);
+                  clickElement(notNowBtn);
                   return;
                 }
               }
